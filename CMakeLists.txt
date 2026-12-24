@@ -4,7 +4,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCO
 
 project(obs-studio VERSION ${OBS_VERSION_CANONICAL})
 
-if(CMAKE_HOST_SYSTEM_NAME MATCHES "Windows")
+if(CMAKE_HOST_SYSTEM_NAME MATCHES "Windows" AND NOT OS_ANDROID)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows/architecture.cmake")
   if(NOT OBS_PARENT_ARCHITECTURE STREQUAL CMAKE_VS_PLATFORM_NAME)
     return()
@@ -19,6 +19,10 @@ option(ENABLE_UI "Enable building with UI (requires Qt)" ON)
 option(ENABLE_SCRIPTING "Enable scripting support" ON)
 option(ENABLE_HEVC "Enable HEVC encoders" ON)
 
+if(OS_ANDROID AND ENABLE_UI)
+  message(FATAL_ERROR "The ICEWIRE Cast Qt frontend has not been connected to the Android platform backend yet. Configure -DENABLE_UI=OFF for the native engine target.")
+endif()
+
 add_subdirectory(libobs)
 if(OS_WINDOWS)
   add_subdirectory(libobs-d3d11)
@@ -28,10 +32,12 @@ add_subdirectory(libobs-opengl)
 if(OS_MACOS)
   add_subdirectory(libobs-metal)
 endif()
-add_subdirectory(plugins)
-
-add_subdirectory(test/test-input)
-
-add_subdirectory(frontend)
+if(NOT OS_ANDROID)
+  add_subdirectory(plugins)
+  add_subdirectory(test/test-input)
+  add_subdirectory(frontend)
+else()
+  add_subdirectory(build-aux/android-engine-smoke)
+endif()
 
 message_configuration()
