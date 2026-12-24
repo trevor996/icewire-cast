@@ -2,11 +2,11 @@
 
 The `codex/native-android-frontend` branch ports the existing ICEWIRE Cast Qt Widgets/OBS frontend to ARM64 Android. It extends the cross-compiled engine in [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The branch keeps the desktop fork’s IWC sign-in, cloud event selection, and studio widgets. The Android WebView is scoped to the existing ICEWIRE account security page. The studio itself is Qt Widgets using libobs and Android EGL surfaces.
 
-The native Qt studio successfully cross-compiled and linked as `frontend/libiwc-cast_arm64-v8a.so`. The linked file is AArch64, uses 16 KB ELF load alignment, and depends on the fork’s real libobs and Qt Widgets. Java security and session classes compiled against Android 36. No physical Android device was connected for runtime tests and no Qt studio APK is published from this checkpoint.
+The native Qt studio successfully cross-compiled and linked as `frontend/libiwc-cast_arm64-v8a.so`. The linked file is AArch64, uses 16 KB ELF load alignment, and depends on the fork’s real libobs and Qt Widgets. Java security and session classes compiled against Android 36. The private packaging check passed with an Android debug signature, a separate application ID, and a 16 KB aligned APK. No physical Android device was connected for runtime tests. This development APK stays private because the live output modules remain incomplete.
 
 ## Windows cross-build
 
-1. Use the Android SDK and dependencies from [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The frontend needs the SDK Platform 36, Build Tools 36, NDK `27.1.12297006`, and Java 17 or newer. It uses Qt 6.9.3 `android_arm64_v8a` and its matching Windows `msvc2022_64` host kit.
+1. Use the Android SDK and dependencies from [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The frontend needs the SDK Platform 36, Build Tools 36, NDK `27.1.12297006`, and JDK 17 for the Qt Gradle wrapper. It uses Qt 6.9.3 `android_arm64_v8a` and its matching Windows `msvc2022_64` host kit.
 2. Install `nlohmann_json 3.11.3` into the same Android dependency prefix. This header-only package supplies the existing OBS plugin manager and output settings. Cross-compile `qrcodegencpp 1.8.0` with `-fPIC`, and place `libqrcodegencpp.a` and `qrcodegen.hpp` in the prefix. Unpack curl and its pinned OpenSSL runtime.
 3. Configure with the Android NDK toolchain. With paths adjusted for the local checkout, the frontend was configured with the following commands.
 
@@ -24,7 +24,7 @@ $sslLib = "$openssl/ssl/libs/android.arm64-v8a/libssl.so"
 $cryptoLib = "$openssl/crypto/libs/android.arm64-v8a/libcrypto.so"
 $env:ANDROID_SDK_ROOT = $sdk
 $env:ANDROID_NDK_ROOT = $ndk
-$env:JAVA_HOME = 'C:/Program Files/Android/Android Studio/jbr'
+$env:JAVA_HOME = 'C:/Program Files/Microsoft/jdk-17.0.20.8-hotspot'
 $ffmpegInputs = foreach ($component in @('avcodec', 'avformat', 'avutil', 'swresample', 'swscale')) {
   "-DFFmpeg_${component}_LIBRARY=$ffmpeg/libffmpeg.so"
   "-DFFmpeg_${component}_INCLUDE_DIR=$ffmpeg/include"
@@ -41,6 +41,18 @@ cmake -S . -B C:/tmp/iwc-android-frontend-build -G Ninja `
   "-Dqrcodegencpp_LIBRARY=$deps/lib/libqrcodegencpp.a" "-Dqrcodegencpp_IMPLIB=$deps/lib/libqrcodegencpp.a" `
   "-DIWC_ANDROID_PACKAGE_LIBRARIES=$ffmpeg/libffmpeg.so;$curlLib;$sslLib;$cryptoLib" @ffmpegInputs
 cmake --build C:/tmp/iwc-android-frontend-build --target obs-studio --parallel 10
+```
+
+On Windows, use a short Qt deployment directory to keep Gradle’s generated class paths within its path limit. With the paths above, the developer packaging check used the following commands.
+
+```powershell
+$build = 'C:/tmp/iwc-android-frontend-build'
+$apkDir = 'C:/tmp/iwca'
+New-Item -Force -ItemType Directory "$apkDir/libs/arm64-v8a" | Out-Null
+Copy-Item -LiteralPath "$build/frontend/libiwc-cast_arm64-v8a.so" -Destination "$apkDir/libs/arm64-v8a"
+& "$qtHost/bin/androiddeployqt.exe" --input "$build/frontend/android-obs-studio-deployment-settings.json" `
+  --output $apkDir --android-platform android-36 --jdk $env:JAVA_HOME --gradle
+& "$sdk/build-tools/36.0.0/zipalign.exe" -c -P 16 4 "$apkDir/build/outputs/apk/debug/iwca-debug.apk"
 ```
 
 The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply.
