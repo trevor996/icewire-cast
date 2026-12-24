@@ -39,9 +39,8 @@ struct gl_windowinfo;
  * ========================================================================== */
 #if defined(__ANDROID__)
 
-/* 等价替换：GL_BGRA_EXT 来自 GL_EXT_texture_format_BGRA8888（已由 glad 生成）。
- * 数值和桌面的 GL_BGRA 相同(0x80E1)，但只有设备支持该扩展时才能用 ——
- * 用到的 GS_BGRX/GS_BGRA 纹理创建时会因 EGL 驱动报错而失败，不会静默错色。 */
+/* The extension enum matches desktop GL_BGRA. GLES texture uploads and
+ * staging use GL_RGBA for BGRA-family formats and swap red/blue in memory. */
 #define GL_BGRA GL_BGRA_EXT
 
 /* 等价替换：ES 核心没有 GL_FRAMEBUFFER_SRGB 开关，但 GL_EXT_sRGB_write_control 补的就是
@@ -179,10 +178,10 @@ static inline GLenum convert_gs_format(enum gs_color_format format)
  *         另一条路是 internalformat=GL_BGRA8_EXT + format=GL_BGRA_EXT（实测 texImage + FBO 都过，
  *         字节序和桌面一模一样），但它没有 sRGB 版本 —— OBS 到处用 gs_enable_framebuffer_srgb()
  *         切换、且依赖 sRGB 存储做硬件线性化，所以选 sized sRGB + GL_RGBA，字节序自己补。
- *   回读：glReadPixels 用 format=GL_BGRA_EXT 合法（GL_EXT_read_format_bgra 在位），且会把通道
- *         按 B,G,R,A 落回内存 —— 与桌面一致，所以 gl-stagesurf.c 继续用 convert_gs_format，不交换。
+ *   回读：GL_EXT_read_format_bgra 是可选扩展；gl-stagesurf.c 使用 GL_RGBA，
+ *         再通过 gl_swap_rb_bgra() 将通道按 B,G,R,A 写入内存。
  *   另外 GL_UNPACK_SWAP_BYTES 实测会把 1 字节分量的数据直接弄坏（读回 2,0,0,0），不能用。
- * 结论：GS_BGRA 的"内存里是 B,G,R,A"这层含义，在 Android 上由 gl_swap_rb_bgra() 在上传前自己补。 */
+ * 结论：GS_BGRA 的"内存里是 B,G,R,A"这层含义，在 Android 上由 gl_swap_rb_bgra() 保证。 */
 static inline GLenum convert_gs_upload_format(enum gs_color_format format)
 {
 #if defined(__ANDROID__)
@@ -740,6 +739,11 @@ struct gs_stage_surface {
 	GLint gl_internal_format;
 	GLenum gl_type;
 	GLuint pack_buffer;
+#if defined(__ANDROID__)
+	bool swap_readback_channels;
+	bool readback_ready;
+	uint8_t *readback_pixels;
+#endif
 };
 
 struct gs_zstencil_buffer {

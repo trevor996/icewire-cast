@@ -51,9 +51,15 @@ gs_stagesurf_t *device_stagesurface_create(gs_device_t *device, uint32_t width, 
 	surf->format = color_format;
 	surf->width = width;
 	surf->height = height;
-	/* 只给 glReadPixels 用（见本文件 device_stage_texture），所以这里刻意与上传侧不对称：
-	 * 上传走 convert_gs_upload_format，回读保持 GL_BGRA_EXT 且不需要换序。理由见 gl-subsystem.h。 */
 	surf->gl_format = convert_gs_format(color_format);
+#if defined(__ANDROID__)
+	/* GLES guarantees RGBA/UNSIGNED_BYTE for normalized color attachments.
+	 * BGRA readback requires an optional driver extension. */
+	surf->swap_readback_channels = gs_format_needs_rb_swap(color_format);
+	if (surf->swap_readback_channels)
+		surf->gl_format = GL_RGBA;
+#endif
+
 	surf->gl_internal_format = convert_gs_internal_format(color_format);
 	surf->gl_type = get_gl_format_type(color_format);
 	surf->bytes_per_pixel = gs_get_format_bpp(color_format) / 8;
@@ -72,6 +78,9 @@ void gs_stagesurface_destroy(gs_stagesurf_t *stagesurf)
 	if (stagesurf) {
 		if (stagesurf->pack_buffer)
 			gl_delete_buffers(1, &stagesurf->pack_buffer);
+#if defined(__ANDROID__)
+		bfree(stagesurf->readback_pixels);
+#endif
 
 		bfree(stagesurf);
 	}
@@ -122,6 +131,11 @@ void device_stage_texture(gs_device_t *device, gs_stagesurf_t *dst, gs_texture_t
 	GLint last_fbo;
 	bool success = false;
 
+#if defined(__ANDROID__)
+	if (dst)
+		dst->readback_ready = false;
+#endif
+
 	if (!can_stage(dst, tex2d))
 		goto failed;
 
@@ -129,6 +143,8 @@ void device_stage_texture(gs_device_t *device, gs_stagesurf_t *dst, gs_texture_t
 		goto failed;
 
 	fbo = get_fbo(src, dst->width, dst->height);
+	if (!fbo)
+		goto failed_unbind_buffer;
 
 	if (!gl_get_integer_v(GL_READ_FRAMEBUFFER_BINDING, &last_fbo))
 		goto failed_unbind_buffer;
@@ -143,6 +159,9 @@ void device_stage_texture(gs_device_t *device, gs_stagesurf_t *dst, gs_texture_t
 	if (!gl_success("glReadPixels"))
 		goto failed_unbind_all;
 
+#if defined(__ANDROID__)
+	dst->readback_ready = true;
+#endif
 	success = true;
 
 failed_unbind_all:
@@ -206,16 +225,40 @@ enum gs_color_format gs_stagesurface_get_color_format(const gs_stagesurf_t *stag
 
 bool gs_stagesurface_map(gs_stagesurf_t *stagesurf, uint8_t **data, uint32_t *linesize)
 {
+#if defined(__ANDROID__)
+	if (!stagesurf->readback_ready)
+		return false;
+#endif
+
 	if (!gl_bind_buffer(GL_PIXEL_PACK_BUFFER, stagesurf->pack_buffer))
 		goto fail;
 
-	*data = gl_map_buffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
-	if (!gl_success("glMapBuffer"))
-		goto fail;
+	uint8_t *mapped = gl_map_buffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+	const bool map_ok = gl_success("map pixel pack buffer");
 
 	gl_bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
 
+	if (!map_ok || !mapped) {
+		if (mapped)
+			gs_stagesurface_unmap(stagesurf);
+		goto fail;
+	}
+
+	*data = mapped;
 	*linesize = stagesurf->bytes_per_pixel * stagesurf->width;
+
+#if defined(__ANDROID__)
+	if (stagesurf->swap_readback_channels) {
+		const size_t pixels = (size_t)stagesurf->width * stagesurf->height;
+		if (!stagesurf->readback_pixels)
+			stagesurf->readback_pixels = bmalloc(pixels * stagesurf->bytes_per_pixel);
+
+		/* Keep OBS's BGRA buffer layout without writing to the read-only PBO. */
+		gl_swap_rb_bgra(stagesurf->readback_pixels, mapped, pixels);
+		*data = stagesurf->readback_pixels;
+	}
+#endif
+
 	return true;
 
 fail:
