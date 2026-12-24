@@ -41,6 +41,11 @@ struct Config {
 	std::atomic<bool> AlertsEnabled = false;
 	std::atomic<bool> AuthRequired = true;
 	std::string ServerPassword;
+	// Tablet links last for this desktop session. The server snapshots the
+	// chosen private-network address and prefix each time it starts.
+	QString CrewLinkAddress;
+	int CrewLinkPrefix = -1;
+	std::string CrewLinkPassword;
 };
 
 json MigrateGlobalConfigData();

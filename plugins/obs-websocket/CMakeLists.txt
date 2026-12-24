@@ -41,6 +41,8 @@ target_sources(
           src/forms/resources.qrc
           src/forms/SettingsDialog.cpp
           src/forms/SettingsDialog.h
+          src/forms/TabletLink.cpp
+          src/forms/TabletLink.h
           src/obs-websocket.cpp
           src/obs-websocket.h
           src/WebSocketApi.cpp

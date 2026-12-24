@@ -18,7 +18,15 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include <QAction>
+#include <QEventLoop>
 #include <QMainWindow>
+#include <QPointer>
+#include <QThread>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <thread>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 
@@ -28,6 +36,78 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "websocketserver/WebSocketServer.h"
 #include "eventhandler/EventHandler.h"
 #include "forms/SettingsDialog.h"
+#include "forms/TabletLink.h"
+
+namespace {
+
+struct TakeRequest {
+	std::mutex mutex;
+	std::condition_variable changed;
+	bool done = false;
+	bool cancelled = false;
+	bool ok = false;
+	std::string error = "The desktop studio is unavailable.";
+};
+
+void IwcTakePreview(obs_data_t *data, obs_data_t *response, void *privateData)
+{
+	const auto server = GetWebSocketServer();
+	if (!server || !server->IsListening() || !server->RequiresAuthentication()) {
+		obs_data_set_string(response, "error", "Require desktop password authentication before using crew controls.");
+		return;
+	}
+	const auto *kind = obs_data_get_string(data, "transitionKind");
+	const auto *preview = obs_data_get_string(data, "expectedPreviewSceneName");
+	if ((strcmp(kind, "cut") != 0 && strcmp(kind, "fade") != 0) || !*preview || strlen(preview) > 1024) {
+		obs_data_set_string(response, "error", "Choose Cut or Fade and supply the current Preview scene.");
+		return;
+	}
+
+	auto request = std::make_shared<TakeRequest>();
+	auto window = *static_cast<QPointer<QMainWindow> *>(privateData);
+	if (!window) {
+		obs_data_set_string(response, "error", "The desktop studio is closed.");
+		return;
+	}
+	const auto take = [request, kind = std::string(kind), preview = std::string(preview)] {
+		std::lock_guard lock(request->mutex);
+		if (request->cancelled)
+			return;
+		calldata_t args = {};
+		calldata_set_string(&args, "kind", kind.c_str());
+		calldata_set_string(&args, "expected_preview", preview.c_str());
+		if (proc_handler_call(obs_get_proc_handler(), "iwc_desktop_take", &args)) {
+			request->ok = calldata_bool(&args, "ok");
+			if (const auto *error = calldata_string(&args, "error"))
+				request->error = error;
+		}
+		calldata_free(&args);
+		request->done = true;
+		request->changed.notify_one();
+	};
+
+	if (QThread::currentThread() == window->thread())
+		take();
+	else
+		QMetaObject::invokeMethod(window, take, Qt::QueuedConnection);
+
+	std::unique_lock lock(request->mutex);
+	if (!request->changed.wait_for(lock, std::chrono::seconds(2), [&] { return request->done; })) {
+		request->cancelled = true;
+		request->error = "The desktop did not accept the transition. Check Preview before trying again.";
+	}
+	obs_data_set_bool(response, "ok", request->ok);
+	if (!request->ok)
+		obs_data_set_string(response, "error", request->error.c_str());
+}
+
+void IwcCrewLinkStatus(obs_data_t *, obs_data_t *response, void *)
+{
+	const auto server = GetWebSocketServer();
+	obs_data_set_bool(response, "ok", server && server->RequiresAuthentication());
+}
+
+} // namespace
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-websocket", "en-US")
@@ -47,6 +127,7 @@ EventHandlerPtr _eventHandler;
 WebSocketApiPtr _webSocketApi;
 WebSocketServerPtr _webSocketServer;
 SettingsDialog *_settingsDialog = nullptr;
+QPointer<QMainWindow> _iwcMainWindow;
 
 void OnWebSocketApiVendorEvent(std::string vendorName, std::string eventType, obs_data_t *obsEventData);
 void OnEvent(uint64_t requiredIntent, std::string eventType, json eventData, uint8_t rpcVersion);
@@ -90,13 +171,33 @@ bool obs_module_load(void)
 	// Initialize the settings dialog
 	obs_frontend_push_ui_translation(obs_module_get_string);
 	QMainWindow *mainWindow = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	_iwcMainWindow = mainWindow;
 	_settingsDialog = new SettingsDialog(mainWindow);
 	obs_frontend_pop_ui_translation();
+
+	// Local UI entry point for the managed desktop. Only the v5 requests
+	// below are exposed to connected, authenticated WebSocket clients.
+	proc_handler_add(obs_get_proc_handler(), "void iwc_open_tablet_link()",
+			 [](void *window, calldata_t *) {
+				 const auto &parent = *static_cast<QPointer<QMainWindow> *>(window);
+				 if (parent)
+					 ShowIwcTabletLink(parent);
+			 },
+			 &_iwcMainWindow);
+	if (auto vendor = obs_websocket_register_vendor("icewire-cast")) {
+		obs_websocket_vendor_register_request(vendor, "Take", IwcTakePreview, &_iwcMainWindow);
+		obs_websocket_vendor_register_request(vendor, "GetCrewLinkStatus", IwcCrewLinkStatus, nullptr);
+	}
 
 	// Add the settings dialog to the tools menu
 	const char *menuActionText = obs_module_text("OBSWebSocket.Settings.DialogTitle");
 	QAction *menuAction = (QAction *)obs_frontend_add_tools_menu_qaction(menuActionText);
-	QObject::connect(menuAction, &QAction::triggered, [] { _settingsDialog->ToggleShowHide(); });
+	QObject::connect(menuAction, &QAction::triggered, [mainWindow] {
+		if (_config && !_config->CrewLinkAddress.isEmpty())
+			ShowIwcTabletLink(mainWindow);
+		else
+			_settingsDialog->ToggleShowHide();
+	});
 
 	blog(LOG_INFO, "[obs_module_load] Module loaded.");
 	return true;
@@ -128,10 +229,25 @@ void obs_module_unload(void)
 	blog(LOG_INFO, "[obs_module_unload] Shutting down...");
 
 	// Shutdown the WebSocket server if it is running
+	auto pumpUi = [] {
+		QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
+		QThread::msleep(10);
+	};
+	while (_webSocketServer->IsStopping())
+		pumpUi();
 	if (_webSocketServer->IsListening()) {
-		blog_debug("[obs_module_unload] WebSocket server is running. Stopping...");
-		_webSocketServer->Stop();
+		// Some in-flight vendor and OBS requests need the UI thread. Keep it
+		// responsive until the socket worker has finished during shutdown.
+		std::atomic<bool> stopped = false;
+		std::thread stopping([&stopped] {
+			_webSocketServer->Stop();
+			stopped.store(true);
+		});
+		while (!stopped.load())
+			pumpUi();
+		stopping.join();
 	}
+	CloseIwcTabletLink();
 
 	// Release the WebSocket server
 	_webSocketServer->SetClientSubscriptionCallback(nullptr);

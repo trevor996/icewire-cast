@@ -152,6 +152,11 @@ void SettingsDialog::SaveFormData()
 		blog(LOG_ERROR, "[SettingsDialog::SaveFormData] Unable to retreive config!");
 		return;
 	}
+	if (!conf->CrewLinkAddress.isEmpty()) {
+		QMessageBox::information(this, "Tablet access is active",
+					 "End tablet access before changing WebSocket settings.");
+		return;
+	}
 
 	if (ui->serverPasswordLineEdit->text().length() < 6) {
 		QMessageBox msgBox;
@@ -184,6 +189,7 @@ void SettingsDialog::SaveFormData()
 
 	bool needsRestart = (conf->ServerEnabled != ui->enableWebSocketServerCheckBox->isChecked()) ||
 			    (conf->ServerPort != ui->serverPortSpinBox->value()) ||
+			    (conf->AuthRequired != ui->enableAuthenticationCheckBox->isChecked()) ||
 			    (ui->enableAuthenticationCheckBox->isChecked() &&
 			     conf->ServerPassword != ui->serverPasswordLineEdit->text().toStdString());
 

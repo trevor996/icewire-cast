@@ -120,6 +120,54 @@ void OBSBasic::TriggerQuickTransition(int id)
 	}
 }
 
+const char *OBSBasic::TakeIwcPreview(const char *kind, const char *expectedPreview)
+{
+	if (!IsPreviewProgramMode())
+		return "Studio Mode is unavailable.";
+
+	OBSSource preview = GetCurrentSceneSource();
+	const char *previewName = preview ? obs_source_get_name(preview) : nullptr;
+	if (!previewName || !expectedPreview || strcmp(previewName, expectedPreview) != 0)
+		return "Preview changed on the desktop or another tablet. Check Preview and take it again.";
+	if (preview == GetProgramSource())
+		return "That scene is already in Program.";
+
+	OBSSourceAutoRelease current = obs_get_output_source(0);
+	if (!current || tBarActive || overridingTransition ||
+	    (transitionButton && !transitionButton->isEnabled()))
+		return "A transition is already in progress. Wait for it to finish.";
+	const float progress = obs_transition_get_time(current);
+	if (progress > 0.0f && progress < 1.0f)
+		return "A transition is already in progress. Wait for it to finish.";
+
+	const char *targetId = nullptr;
+	if (kind && strcmp(kind, "cut") == 0)
+		targetId = "cut_transition";
+	else if (kind && strcmp(kind, "fade") == 0)
+		targetId = "fade_transition";
+	if (!targetId)
+		return "Choose Cut or Fade.";
+
+	for (const auto &quick : quickTransitions) {
+		const char *quickId = quick.source ? obs_source_get_id(quick.source) : nullptr;
+		if (quickId && !quick.fadeToBlack && strcmp(quickId, targetId) == 0) {
+			TriggerQuickTransition(quick.id);
+			return nullptr;
+		}
+	}
+
+	const bool cut = strcmp(kind, "cut") == 0;
+	OBSSource target = cut ? cutTransition : fadeTransition;
+	if (!target)
+		return "The requested desktop transition is unavailable.";
+	if (GetCurrentTransition() != target) {
+		OverrideTransition(target);
+		overridingTransition = true;
+	}
+	TransitionToScene(preview, false, true, cut ? 0 : 300);
+	return nullptr;
+}
+
 void OBSBasic::RemoveQuickTransitionHotkey(QuickTransition *qt)
 {
 	obs_hotkey_unregister(qt->hotkey);

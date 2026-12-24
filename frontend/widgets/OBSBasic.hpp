@@ -1442,6 +1442,7 @@ private slots:
 public:
 	OBSSource GetProgramSource();
 	void EnableIwcStudioMode() { SetPreviewProgramMode(true); }
+	const char *TakeIwcPreview(const char *kind, const char *expectedPreview);
 
 	inline bool IsPreviewProgramMode() const { return os_atomic_load_bool(&previewProgramMode); }
 

@@ -71,8 +71,8 @@ void WebSocketServer::ServerRunner()
 
 void WebSocketServer::Start()
 {
-	if (_server.is_listening()) {
-		blog(LOG_WARNING, "[WebSocketServer::Start] Call to Start() but the server is already listening.");
+	if (IsListening() || IsStopping()) {
+		blog(LOG_WARNING, "[WebSocketServer::Start] Cannot start while the server is running or stopping.");
 		return;
 	}
 
@@ -82,11 +82,15 @@ void WebSocketServer::Start()
 		return;
 	}
 
+	_crewLinkAddress = QHostAddress(conf->CrewLinkAddress);
+	_crewLinkPrefix = conf->CrewLinkPrefix;
+	_requiresAuthentication = conf->AuthRequired || !_crewLinkAddress.isNull();
 	_authenticationSalt = Utils::Crypto::GenerateSalt();
-	_authenticationSecret = Utils::Crypto::GenerateSecret(conf->ServerPassword, _authenticationSalt);
+	const auto &password = _crewLinkAddress.isNull() ? conf->ServerPassword : conf->CrewLinkPassword;
+	_authenticationSecret = Utils::Crypto::GenerateSecret(password, _authenticationSalt);
 
 	// Set log levels if debug is enabled
-	if (IsDebugEnabled()) {
+	if (_crewLinkAddress.isNull() && IsDebugEnabled()) {
 		_server.get_alog().set_channels(websocketpp::log::alevel::all);
 		_server.get_alog().clear_channels(websocketpp::log::alevel::frame_header | websocketpp::log::alevel::frame_payload |
 						  websocketpp::log::alevel::control);
@@ -100,7 +104,11 @@ void WebSocketServer::Start()
 	_server.reset();
 
 	websocketpp::lib::error_code errorCode;
-	if (conf->Ipv4Only) {
+	if (!_crewLinkAddress.isNull()) {
+		using namespace websocketpp::lib::asio::ip;
+		_server.listen(tcp::endpoint(address_v4(_crewLinkAddress.toIPv4Address()), conf->ServerPort.load()),
+			       errorCode);
+	} else if (conf->Ipv4Only) {
 		blog(LOG_INFO, "[WebSocketServer::Start] Locked to IPv4 bindings");
 		_server.listen(websocketpp::lib::asio::ip::tcp::v4(), conf->ServerPort, errorCode);
 	} else {
@@ -119,6 +127,7 @@ void WebSocketServer::Start()
 	}
 
 	_server.start_accept();
+	_listening.store(true);
 
 	_serverThread = std::thread(&WebSocketServer::ServerRunner, this);
 
@@ -128,7 +137,10 @@ void WebSocketServer::Start()
 
 void WebSocketServer::Stop()
 {
-	if (!_server.is_listening()) {
+	if (_stopping.exchange(true))
+		return;
+	if (!_listening.exchange(false)) {
+		_stopping.store(false);
 		blog(LOG_WARNING, "[WebSocketServer::Stop] Call to Stop() but the server is not listening.");
 		return;
 	}
@@ -155,10 +167,8 @@ void WebSocketServer::Stop()
 	_threadPool.waitForDone();
 
 	// This can delay the thread that it is running on. Bad but kinda required.
-	while (_sessions.size() > 0)
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
 	_serverThread.join();
+	_stopping.store(false);
 
 	blog(LOG_INFO, "[WebSocketServer::Stop] Server stopped successfully");
 }
@@ -205,6 +215,17 @@ bool WebSocketServer::onValidate(websocketpp::connection_hdl hdl)
 {
 	auto conn = _server.get_con_from_hdl(hdl);
 
+	if (!_crewLinkAddress.isNull()) {
+		websocketpp::lib::error_code errorCode;
+		const auto socketAddress = conn->get_raw_socket().remote_endpoint(errorCode).address();
+		if (errorCode || !socketAddress.is_v4())
+			return false;
+
+		const QHostAddress peer(socketAddress.to_v4().to_uint());
+		if (!peer.isLoopback() && !peer.isInSubnet(_crewLinkAddress, _crewLinkPrefix))
+			return false;
+	}
+
 	std::vector<std::string> requestedSubprotocols = conn->get_requested_subprotocols();
 	for (auto subprotocol : requestedSubprotocols) {
 		if (subprotocol == "obswebsocket.json" || subprotocol == "obswebsocket.msgpack") {
@@ -235,7 +256,7 @@ void WebSocketServer::onOpen(websocketpp::connection_hdl hdl)
 	// Configure session details
 	session->SetRemoteAddress(conn->get_remote_endpoint());
 	session->SetConnectedAt(QDateTime::currentSecsSinceEpoch());
-	session->SetAuthenticationRequired(conf->AuthRequired);
+	session->SetAuthenticationRequired(_requiresAuthentication);
 	std::string selectedSubprotocol = conn->get_subprotocol();
 	if (!selectedSubprotocol.empty()) {
 		if (selectedSubprotocol == "obswebsocket.json")

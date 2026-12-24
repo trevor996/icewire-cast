@@ -889,6 +889,7 @@ private:
 struct Runtime {
 	std::unique_ptr<Iwc::CloudClient> cloud;
 	Iwc::EventContext event;
+	bool takeRequestRegistered = false;
 	QPointer<QDockWidget> scoreDock;
 	QPointer<QDockWidget> commentsDock;
 	QPointer<QDockWidget> mediaDock;
@@ -3084,6 +3085,37 @@ void InstallStudio(OBSBasic *mainWindow)
 	// Preview until the operator presses Cut or Fade to take them live.
 	mainWindow->EnableIwcStudioMode();
 	mainWindow->setWindowTitle(QString("ICEWIRE CAST · %1").arg(state.event.event.value("title").toString("IWC STUDIO")));
+
+	if (!state.takeRequestRegistered) {
+		proc_handler_add(obs_get_proc_handler(),
+				 "void iwc_desktop_take(in string kind, in string expected_preview, out bool ok, out string error)",
+				 [](void *, calldata_t *data) {
+					 const auto *kind = calldata_string(data, "kind");
+					 const auto *preview = calldata_string(data, "expected_preview");
+					 auto *main = OBSBasic::Get();
+					 const auto *error = main ? main->TakeIwcPreview(kind, preview)
+								  : "The desktop studio is closed.";
+					 calldata_set_bool(data, "ok", error == nullptr);
+					 if (error)
+						 calldata_set_string(data, "error", error);
+				 },
+				 nullptr);
+		state.takeRequestRegistered = true;
+	}
+	if (auto *buttons = mainWindow->findChild<QVBoxLayout *>("buttonsVLayout");
+	    buttons && !mainWindow->findChild<QPushButton *>("iwcLinkTabletsButton")) {
+		auto *link = new QPushButton("Link Tablets");
+		link->setObjectName("iwcLinkTabletsButton");
+		link->setToolTip("Manage tablet operators on the same trusted network.");
+		buttons->addWidget(link);
+		QObject::connect(link, &QPushButton::clicked, mainWindow, [mainWindow] {
+			calldata_t data = {};
+			if (!proc_handler_call(obs_get_proc_handler(), "iwc_open_tablet_link", &data))
+				QMessageBox::information(mainWindow, "Link Tablets",
+							 "The ICEWIRE remote control module is unavailable in this installation.");
+			calldata_free(&data);
+		});
+	}
 
 	if (!installAutomaticService(mainWindow, state.event.ingest)) {
 		if (auto *button = mainWindow->findChild<QPushButton *>("streamButton")) {

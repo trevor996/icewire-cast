@@ -24,6 +24,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QThreadPool>
 #include <QString>
 #include <asio.hpp>
+#include <QHostAddress>
 #include <websocketpp/config/asio_no_tls.hpp>
 #include <websocketpp/server.hpp>
 
@@ -58,7 +59,9 @@ public:
 	void BroadcastEvent(uint64_t requiredIntent, const std::string &eventType, const json &eventData = nullptr,
 			    uint8_t rpcVersion = 0);
 	inline void SetObsReady(bool ready) { _obsReady = ready; }
-	inline bool IsListening() { return _server.is_listening(); }
+	inline bool IsListening() const { return _listening.load(); }
+	inline bool IsStopping() const { return _stopping.load(); }
+	inline bool RequiresAuthentication() const { return _requiresAuthentication.load(); }
 	std::vector<WebSocketSessionState> GetWebSocketSessions();
 	inline QThreadPool *GetThreadPool() { return &_threadPool; }
 
@@ -99,6 +102,11 @@ private:
 	std::map<websocketpp::connection_hdl, SessionPtr, std::owner_less<websocketpp::connection_hdl>> _sessions;
 
 	std::atomic<bool> _obsReady = false;
+	std::atomic<bool> _listening = false;
+	std::atomic<bool> _stopping = false;
+	std::atomic<bool> _requiresAuthentication = true;
+	QHostAddress _crewLinkAddress;
+	int _crewLinkPrefix = -1;
 
 	ClientSubscriptionCallback _clientSubscriptionCallback;
 };
