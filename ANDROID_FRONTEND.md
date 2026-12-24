@@ -57,9 +57,19 @@ Copy-Item -LiteralPath "$build/frontend/libiwc-cast_arm64-v8a.so" -Destination "
 
 The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply.
 
+## Optional H.264 MediaCodec module
+
+To build the Android H.264 OBS encoder, add `-DENABLE_ANDROID_MEDIACODEC=ON` and use the `ffmpeg_android_aarch64_ssl` build of FFmpeg 7.1.5-r2 for all FFmpeg headers and link libraries. Bundle its shared `libffmpeg.so` with the compatible Android OpenSSL libraries already used for curl. The Mini FFmpeg package carries H.264 decoding and AAC encoding but has no H.264 encoder. The MediaCodec module checks for the H.264 encoder and its header and crop filters before it registers.
+
+```powershell
+cmake --build C:/tmp/iwc-android-frontend-build --target android-mediacodec
+```
+
+The NDK cross-build links the real OBS video encoder wrapper and uses the Android NDK MediaCodec implementation via FFmpeg. It tries NV12 and I420 for SDR input and requires H.264 stream headers from the codec. The profile and video pipeline remain untested on Samsung hardware. The verified package above was built before this optional module.
+
 ## Remaining work for the full tablet program
 
-- Package the Qt studio with working native H.264/AAC encoders, RTMP/RTMPS output and direct MP4 recording, then test separate ICEWIRE and YouTube destinations. The engine checkpoint has only camera, audio, screen capture, image sources and transitions enabled.
+- Connect the Android H.264 and AAC encoders to the managed studio profiles, wire RTMP/RTMPS and direct MP4 outputs, then test the ICEWIRE and YouTube destinations. Android-specific OBS AAC registration uses the existing FFmpeg build. The H.264 module requires an explicit opt-in and a different FFmpeg build.
 - Configure in-process replay muxing. The desktop FFmpeg helper is a separate program and the reference Android port cannot launch it from the APK using the desktop path.
 - Implement Android-rendered browser and peer-camera inputs, the native scorebug text dependency and production media codecs. Test record/mux behavior, output reconnect, lifecycle permissions and sustained recording/streaming on the target Samsung hardware.
 - Validate sign-in, session restoration, permissions and native event/workspace behavior with a real account on the target hardware. Verify 16 KB ELF alignment for all packaged dependencies before signing a public build.
