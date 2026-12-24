@@ -45,6 +45,8 @@ else()
     endif()
     add_subdirectory(plugins/image-source)
     add_subdirectory(plugins/obs-transitions)
+    # The studio initializes an OBS service before opening the editor.
+    add_subdirectory(plugins/rtmp-services)
     add_subdirectory(frontend)
   endif()
 endif()

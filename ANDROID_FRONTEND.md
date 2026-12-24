@@ -55,7 +55,7 @@ Copy-Item -LiteralPath "$build/frontend/libiwc-cast_arm64-v8a.so" -Destination "
 & "$sdk/build-tools/36.0.0/zipalign.exe" -c -P 16 4 "$apkDir/build/outputs/apk/debug/iwca-debug.apk"
 ```
 
-The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply.
+The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply. Android packages the OBS `rtmp-services` module and its preset data so the studio can initialize its service when opening an event. Sending a stream also requires an RTMP output module.
 
 ## Optional H.264 MediaCodec module
 
