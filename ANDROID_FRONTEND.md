@@ -7,7 +7,7 @@ The native Qt studio successfully cross-compiled and linked as `frontend/libiwc-
 ## Windows cross-build
 
 1. Use the Android SDK and dependencies from [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The frontend needs the SDK Platform 36, Build Tools 36, NDK `27.1.12297006`, and JDK 17 for the Qt Gradle wrapper. It uses Qt 6.9.3 `android_arm64_v8a` and its matching Windows `msvc2022_64` host kit.
-2. Install `nlohmann_json 3.11.3` into the same Android dependency prefix. This header-only package supplies the existing OBS plugin manager and output settings. Cross-compile `qrcodegencpp 1.8.0` with `-fPIC`, and place `libqrcodegencpp.a` and `qrcodegen.hpp` in the prefix. Unpack curl and its pinned OpenSSL runtime.
+2. Install `nlohmann_json 3.11.3` into the same Android dependency prefix. This header-only package supplies the existing OBS plugin manager and output settings. Cross-compile `qrcodegencpp 1.8.0` with `-fPIC`, and place `libqrcodegencpp.a` and `qrcodegen.hpp` in the prefix. Unpack curl and its pinned OpenSSL runtime. Install `lief==0.17.1` in the Python environment selected by CMake. On Windows, use `py -m pip install lief==0.17.1`.
 3. Configure with the Android NDK toolchain. With paths adjusted for the local checkout, the frontend was configured with the following commands.
 
 ```powershell
@@ -56,6 +56,8 @@ Copy-Item -LiteralPath "$build/frontend/libiwc-cast_arm64-v8a.so" -Destination "
 ```
 
 The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply. Android packages the OBS `rtmp-services` module and its preset data so the studio can initialize its service when opening an event. Sending a stream also requires an RTMP output module.
+
+The Android build stages OpenSSL 3 as `libssl_3.so` and `libcrypto_3.so` for Qt. The packaging step updates the bundled curl and FFmpeg dependencies and their symbol-version references to match. CMake keeps the original input libraries for linking and uses the staged copies for deployment. See [Qt 6.9 OpenSSL packaging](https://doc.qt.io/archives/qt-6.9/android-openssl-support.html).
 
 ## Tablet preview validation
 

@@ -161,7 +161,15 @@ message(STATUS "P-1 装载：android-plugin-modules.h 生成，插件数=${_obs_
 # 不需要插件那种改名（androiddeployqt 硬性要求 EXTRA_LIBS 的项以 "lib" 开头，实测记在
 # android-shell/CMakeLists.txt:51-53）。
 set(IWC_ANDROID_PACKAGE_LIBRARIES "" CACHE STRING "Additional shared libraries to bundle in the ICEWIRE Cast APK")
-set(_extra_libs ${IWC_ANDROID_PACKAGE_LIBRARIES})
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(_tls_packaging_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/android/prepare-tls-libraries.py")
+set(_tls_package_dir "${CMAKE_CURRENT_BINARY_DIR}/android-tls-libraries")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_tls_packaging_script}" ${IWC_ANDROID_PACKAGE_LIBRARIES})
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${_tls_packaging_script}" "${_tls_package_dir}" ${IWC_ANDROID_PACKAGE_LIBRARIES}
+  COMMAND_ERROR_IS_FATAL ANY
+  OUTPUT_VARIABLE _extra_libs
+  OUTPUT_STRIP_TRAILING_WHITESPACE)
 foreach(_module IN LISTS _obs_plugin_modules)
   # Gradle and the Android linker both expect extracted library names to start with lib.
   set_property(TARGET ${_module} PROPERTY PREFIX "lib")
@@ -186,8 +194,8 @@ set_target_properties(
     # androiddeployqt 就不再拿自己的模板覆盖清单（同 android-shell 的做法）。
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake/android"
     QT_ANDROID_PACKAGE_NAME "com.turnkeydsn.icewirecast.nativebeta"
-    QT_ANDROID_VERSION_NAME "0.1.0"
-    QT_ANDROID_VERSION_CODE 1
+    QT_ANDROID_VERSION_NAME "0.1.1"
+    QT_ANDROID_VERSION_CODE 2
     QT_ANDROID_COMPILE_SDK_VERSION 36
     QT_ANDROID_TARGET_SDK_VERSION 36
     QT_ANDROID_MIN_SDK_VERSION 29)
