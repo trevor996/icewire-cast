@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include <jni.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,21 +15,44 @@
 enum { frame_width = 320, frame_height = 180 };
 static const char log_tag[] = "IWC-NativeEngine";
 static const char source_id[] = "iwc_native_smoke_color";
+static atomic_uint draw_calls;
 
 struct color_source {
     struct vec4 rgba;
 };
 
 struct frame_probe {
-    atomic_int expected_channel;
-    atomic_bool received;
+    unsigned expected_channel;
+    atomic_uint frames;
+    atomic_uint center;
+    atomic_bool matched;
+};
+
+struct probe_log {
+    pthread_mutex_t mutex;
+    char renderer[192];
+    char error[256];
 };
 
 static void obs_log(int level, const char *message, va_list args, void *context)
 {
-    UNUSED_PARAMETER(context);
+    struct probe_log *log = context;
     int priority = level <= LOG_ERROR ? ANDROID_LOG_ERROR
                                       : level <= LOG_WARNING ? ANDROID_LOG_WARN : ANDROID_LOG_INFO;
+    const bool is_renderer = strncmp(message, "Loading up OpenGL on adapter", 28) == 0;
+    if (is_renderer || level <= LOG_ERROR) {
+        pthread_mutex_lock(&log->mutex);
+        char *buffer = is_renderer ? log->renderer : log->error;
+        const size_t capacity = is_renderer ? sizeof(log->renderer) : sizeof(log->error);
+        if (!buffer[0]) {
+            va_list copy;
+            va_copy(copy, args);
+            vsnprintf(buffer, capacity, message, copy);
+            va_end(copy);
+            buffer[strcspn(buffer, "\r\n")] = '\0';
+        }
+        pthread_mutex_unlock(&log->mutex);
+    }
     __android_log_vprint(priority, log_tag, message, args);
 }
 
@@ -66,8 +90,10 @@ static void color_render(void *data, gs_effect_t *effect)
     gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
     gs_eparam_t *parameter = gs_effect_get_param_by_name(solid, "color");
     gs_effect_set_vec4(parameter, &color->rgba);
-    while (gs_effect_loop(solid, "Solid"))
+    while (gs_effect_loop(solid, "Solid")) {
         gs_draw_sprite(NULL, 0, frame_width, frame_height);
+        atomic_fetch_add(&draw_calls, 1);
+    }
 }
 
 static const struct obs_source_info color_info = {
@@ -103,24 +129,49 @@ static obs_scene_t *create_color_scene(const char *name, uint32_t color)
 static void inspect_frame(void *data, struct video_data *frame)
 {
     struct frame_probe *probe = data;
+    if (!frame->data[0] || frame->linesize[0] < frame_width * 4)
+        return;
     const uint8_t *pixel = frame->data[0] + frame->linesize[0] * (frame_height / 2) + (frame_width / 2) * 4;
-    int channel = atomic_load(&probe->expected_channel);
+    const unsigned channel = probe->expected_channel;
+    const unsigned center = (unsigned)pixel[2] << 24 | (unsigned)pixel[1] << 16 | (unsigned)pixel[0] << 8 | pixel[3];
+    atomic_store(&probe->center, center);
+    atomic_fetch_add(&probe->frames, 1);
     if (pixel[channel] > 150 && pixel[(channel + 1) % 3] < 100 && pixel[(channel + 2) % 3] < 100)
-        atomic_store(&probe->received, true);
+        atomic_store(&probe->matched, true);
 }
 
 static bool wait_for_frame(struct frame_probe *probe)
 {
     const struct timespec pause = {.tv_nsec = 30 * 1000 * 1000};
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        if (atomic_load(&probe->received))
+    for (int attempt = 0; attempt < 167; ++attempt) {
+        if (atomic_load(&probe->matched))
             return true;
         nanosleep(&pause, NULL);
     }
-    return atomic_load(&probe->received);
+    return atomic_load(&probe->matched);
 }
 
-static const char *test_scenes(void)
+static bool check_scene(obs_scene_t *scene, unsigned channel, char *details, size_t capacity)
+{
+    struct frame_probe probe = {.expected_channel = channel, .frames = 0, .center = 0, .matched = false};
+    const unsigned initial_draws = atomic_load(&draw_calls);
+    obs_set_output_source(0, obs_scene_get_source(scene));
+    obs_add_raw_video_callback(NULL, inspect_frame, &probe);
+    const bool matched = wait_for_frame(&probe);
+    obs_remove_raw_video_callback(inspect_frame, &probe);
+
+    const unsigned frames = atomic_load(&probe.frames);
+    const unsigned draws = atomic_load(&draw_calls) - initial_draws;
+    if (frames) {
+        snprintf(details, capacity, "%u frames, %u source draws, center RGBA #%08X",
+                 frames, draws, atomic_load(&probe.center));
+    } else {
+        snprintf(details, capacity, "no video frames delivered, %u source draws", draws);
+    }
+    return matched;
+}
+
+static const char *test_scenes(char *details, size_t capacity)
 {
     static const struct obs_audio_info audio = {
         .samples_per_sec = 48000,
@@ -134,25 +185,19 @@ static const char *test_scenes(void)
     obs_scene_t *red = create_color_scene("Native Red", 0xff0000ff);
     const char *result = "FAIL: OBS could not create both scenes.";
     if (green && red) {
-        struct frame_probe probe = {.expected_channel = 1, .received = false};
-        obs_set_output_source(0, obs_scene_get_source(green));
-        obs_add_raw_video_callback(NULL, inspect_frame, &probe);
-        if (wait_for_frame(&probe)) {
-            /* Drain the first run before arming a new sample. */
-            obs_remove_raw_video_callback(inspect_frame, &probe);
-            atomic_store(&probe.expected_channel, 0);
-            atomic_store(&probe.received, false);
-            obs_set_output_source(0, obs_scene_get_source(red));
-            obs_add_raw_video_callback(NULL, inspect_frame, &probe);
-            if (wait_for_frame(&probe))
-                result = "PASS: native OBS startup, EGL rendering, audio mixer, two composited scenes, "
-                         "Program switch and pixel readback.";
+        char green_details[128];
+        char red_details[128];
+        if (check_scene(green, 1, green_details, sizeof(green_details))) {
+            /* libobs stages the 8-bit Program frame in BGRA, so red is byte 2. */
+            if (check_scene(red, 2, red_details, sizeof(red_details)))
+                result = "PASS: native OBS startup, EGL rendering, audio mixer, Program switch and pixel readback.";
             else
-                result = "FAIL: the second Program scene did not produce its expected pixels.";
+                result = "FAIL: the second Program scene did not produce red.";
+            snprintf(details, capacity, "\n\nGreen scene: %s\nRed scene: %s", green_details, red_details);
         } else {
-            result = "FAIL: the first Program scene did not produce its expected pixels.";
+            result = "FAIL: the first Program scene did not produce green.";
+            snprintf(details, capacity, "\n\nGreen scene: %s", green_details);
         }
-        obs_remove_raw_video_callback(inspect_frame, &probe);
         obs_set_output_source(0, NULL);
     }
     if (red)
@@ -214,9 +259,11 @@ JNIEXPORT jstring JNICALL Java_com_turnkeydsn_icewirecast_diagnostics_EngineActi
         return NULL;
     }
 
-    base_set_log_handler(obs_log, NULL);
+    struct probe_log log = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+    base_set_log_handler(obs_log, &log);
     const char *result = "FAIL: could not configure the private OBS resource path.";
     char video_error[128];
+    char details[320] = "";
     if (setenv("OBS_ROOT_PATH", root, 1) == 0) {
         if (!obs_startup("en-US", NULL, NULL)) {
             result = "FAIL: native OBS startup was rejected. See Android logcat.";
@@ -229,14 +276,14 @@ JNIEXPORT jstring JNICALL Java_com_turnkeydsn_icewirecast_diagnostics_EngineActi
                 .base_height = frame_height,
                 .output_width = frame_width,
                 .output_height = frame_height,
-                .output_format = VIDEO_FORMAT_RGBA,
+                .output_format = VIDEO_FORMAT_BGRA,
                 .colorspace = VIDEO_CS_SRGB,
                 .range = VIDEO_RANGE_FULL,
                 .scale_type = OBS_SCALE_BILINEAR,
             };
             int status = obs_reset_video(&video);
             if (status == OBS_VIDEO_SUCCESS) {
-                result = test_scenes();
+                result = test_scenes(details, sizeof(details));
                 if (strncmp(result, "PASS:", 5) == 0) {
                     if (load_capture_modules(module, root))
                         result = "PASS: native OBS, EGL, audio mixer, two Program scenes and pixel readback. "
@@ -257,6 +304,13 @@ JNIEXPORT jstring JNICALL Java_com_turnkeydsn_icewirecast_diagnostics_EngineActi
 
     (*env)->ReleaseStringUTFChars(env, module_path, module);
     (*env)->ReleaseStringUTFChars(env, root_path, root);
-    __android_log_print(ANDROID_LOG_INFO, log_tag, "%s", result);
-    return (*env)->NewStringUTF(env, result);
+    base_set_log_handler(NULL, NULL);
+    pthread_mutex_destroy(&log.mutex);
+
+    char report[1024];
+    snprintf(report, sizeof(report), "%s%s%s%s%s%s", result, details,
+             log.renderer[0] ? "\n\n" : "", log.renderer,
+             log.error[0] ? "\nFirst engine error: " : "", log.error);
+    __android_log_print(ANDROID_LOG_INFO, log_tag, "%s", report);
+    return (*env)->NewStringUTF(env, report);
 }

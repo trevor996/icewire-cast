@@ -1,6 +1,6 @@
 # ICEWIRE Cast Android engine diagnostic
 
-This is an Android build of the OBS engine in the ICEWIRE Cast desktop fork. The separate **ICEWIRE Cast Engine Test** app initializes libobs, its EGL renderer, its audio mixer, and two OBS scenes. It switches the Program scene checks the rendered center pixel after each switch, and confirms that Android Camera2, AAudio and screen capture OBS modules register. It has no network, camera, microphone, or file-picker permission requests. It is a diagnostic build. The production editor, permission host, actual capture, output plugins, ICEWIRE sign-in, and collaboration are separate work.
+This is an Android build of the OBS engine in the ICEWIRE Cast desktop fork. The separate **ICEWIRE Cast Engine Test** app initializes libobs, its EGL renderer, its audio mixer, and two OBS scenes. It switches the Program scene, checks the rendered center pixel after each switch, and confirms that Android Camera2, AAudio and screen capture OBS modules register. It has no network, camera, microphone, or file-picker permission requests. It is a diagnostic build. The production editor, permission host, actual capture, output plugins, ICEWIRE sign-in, and collaboration are separate work.
 
 ## Provenance
 
@@ -41,7 +41,9 @@ The build creates `liblibobs.so`, `libobs-opengl.so`, and `libiwc-android-smoke.
 
 ## Check on a Galaxy Tab
 
-Install the test APK and launch **ICEWIRE Cast Engine Test**. The expected result is `PASS: native OBS, EGL, audio mixer, two Program scenes and pixel readback. Camera, microphone and screen source modules registered.` For a failure, capture the message or use `adb logcat -s IWC-NativeEngine`. Local checks verified the build, symbols, signing, manifest, and page alignment. No Samsung or compatible emulator was connected for a runtime test.
+Install the test APK and launch **ICEWIRE Cast Engine Test**. Version `0.2-engine` can update the previous published diagnostic in place when signed with the same key. The expected result is `PASS: native OBS, EGL, audio mixer, two Program scenes and pixel readback. Camera, microphone and screen source modules registered.` Use **Copy result** to share the delivered frame count, source draw count, center pixel, graphics adapter and first engine error. To capture detailed logs, run `adb logcat -s IWC-NativeEngine`.
+
+Android staging reads 8-bit BGRA-family textures through OpenGL ES `GL_RGBA` and `GL_UNSIGNED_BYTE`. It swaps red and blue in a CPU buffer to preserve OBS's BGRA output format. This avoids relying on the optional `GL_EXT_read_format_bgra` driver extension. Local checks verified the ARM64 build, manifest, signing and APK alignment. A host OpenGL ES test verified the framebuffer read and byte order. No Samsung or compatible Android emulator was connected for an app runtime test.
 
 ## Continue toward the production app
 

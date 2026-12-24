@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.turnkeydsn.icewirecast.diagnostics"
-    android:versionCode="1" android:versionName="0.1-engine">
+    android:versionCode="2" android:versionName="0.2-engine">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-feature android:glEsVersion="0x00030001" android:required="true" />
     <application android:label="ICEWIRE Cast Engine Test" android:allowBackup="false"
