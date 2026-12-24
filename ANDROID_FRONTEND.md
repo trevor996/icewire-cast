@@ -2,7 +2,7 @@
 
 The `codex/native-android-frontend` branch ports the existing ICEWIRE Cast Qt Widgets/OBS frontend to ARM64 Android. It extends the cross-compiled engine in [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The branch keeps the desktop fork’s IWC sign-in, cloud event selection, and studio widgets. The Android WebView is scoped to the existing ICEWIRE account security page. The studio itself is Qt Widgets using libobs and Android EGL surfaces.
 
-This is a development checkpoint. Real-device runtime, capture permissions and streaming are still unverified. No Qt studio APK is published from this checkpoint.
+The native Qt studio successfully cross-compiled and linked as `frontend/libiwc-cast_arm64-v8a.so`. The linked file is AArch64, uses 16 KB ELF load alignment, and depends on the fork’s real libobs and Qt Widgets. Java security and session classes compiled against Android 36. No physical Android device was connected for runtime tests and no Qt studio APK is published from this checkpoint.
 
 ## Windows cross-build
 
