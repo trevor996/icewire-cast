@@ -57,6 +57,10 @@ Copy-Item -LiteralPath "$build/frontend/libiwc-cast_arm64-v8a.so" -Destination "
 
 The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply. Android packages the OBS `rtmp-services` module and its preset data so the studio can initialize its service when opening an event. Sending a stream also requires an RTMP output module.
 
+## Tablet preview validation
+
+The native engine diagnostic 0.2 passed on a Samsung SM-X930 running Android 16 with a Mali-G925-Immortalis MC12 GPU. It read the green and red Program scenes as `#00FF00FF` and `#FF0000FF` and registered the camera, microphone, and screen source modules. To test the studio, sign in, select an existing test event, add the built-in Camera2 source, and verify that Cut brings Preview into Program. The Android preview does not provision broadcast delivery, report Windows installation telemetry, or enable streaming, recording, or replay.
+
 ## Optional H.264 MediaCodec module
 
 To build the Android H.264 OBS encoder, add `-DENABLE_ANDROID_MEDIACODEC=ON` and use the `ffmpeg_android_aarch64_ssl` build of FFmpeg 7.1.5-r2 for all FFmpeg headers and link libraries. Bundle its shared `libffmpeg.so` with the compatible Android OpenSSL libraries already used for curl. The Mini FFmpeg package carries H.264 decoding and AAC encoding but has no H.264 encoder. The MediaCodec module checks for the H.264 encoder and its header and crop filters before it registers.

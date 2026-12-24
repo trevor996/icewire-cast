@@ -313,6 +313,7 @@ QString sessionFile()
 	return directory + "/iwc-session.bin";
 }
 
+#ifndef __ANDROID__
 QString installationId()
 {
 	QSettings settings(QSettings::UserScope, "ICEWIRE", "ICEWIRE CAST");
@@ -325,6 +326,7 @@ QString installationId()
 	}
 	return value;
 }
+#endif
 
 #ifdef BROWSER_AVAILABLE
 class CaptchaDialog final : public QDialog {
@@ -895,6 +897,11 @@ private:
 
 	void prepareAndAccept(QJsonObject bundle)
 	{
+#ifdef __ANDROID__
+		selection->bundle = std::move(bundle);
+		selection->event = selection->bundle.value("event").toObject();
+		selection->clockPreferences = selection->bundle.value("clockPreferences").toObject();
+#else
 		const QJsonObject event = bundle.value("event").toObject();
 		QJsonObject youtube = bundle.value("youtube").toObject();
 		bool useYoutube = false;
@@ -935,6 +942,7 @@ private:
 			const QString message = selection->ingest.value("error").toString("The ICEWIRE streaming provider connection is pending. You can build the production now, but Go Live will stay disabled until the system connection is complete.");
 			QMessageBox::information(this, "IWC studio is ready to build", message);
 		}
+#endif
 		accept();
 	}
 
@@ -1219,6 +1227,7 @@ private:
 	bool loading = false;
 };
 
+#ifndef __ANDROID__
 bool installAutomaticService(OBSBasic *mainWindow, const QJsonObject &ingest)
 {
 	if (!mainWindow || !ingest.value("configured").toBool(false))
@@ -1246,6 +1255,7 @@ bool installAutomaticService(OBSBasic *mainWindow, const QJsonObject &ingest)
 	}
 	return true;
 }
+#endif
 
 QString formatClock(int seconds)
 {
@@ -3081,6 +3091,7 @@ bool RunStartupWorkflow()
 		if (signIn.exec() != QDialog::Accepted)
 			return false;
 	}
+#ifndef __ANDROID__
 	QString checkInError;
 	QString releasePlatform = "windows-x64";
 #ifdef __APPLE__
@@ -3099,6 +3110,7 @@ bool RunStartupWorkflow()
 			  &checkInError);
 	if (!checkInError.isEmpty())
 		blog(LOG_WARNING, "IWC device check-in failed: %s", checkInError.toUtf8().constData());
+#endif
 	while (true) {
 		EventsDialog events(state.cloud.get(), &state.event);
 		const int result = events.exec();
@@ -3119,6 +3131,10 @@ void ConfigureManagedProfile(OBSBasic *mainWindow)
 	config_t *profile = mainWindow->Config();
 	if (!profile)
 		return;
+#ifdef __ANDROID__
+	config_set_bool(profile, "SimpleOutput", "RecRB", false);
+	config_set_bool(profile, "AdvOut", "RecRB", false);
+#else
 	// Operators get a predictable rolling replay without needing access to the
 	// underlying OBS Output settings. Configure both modes so a migrated profile
 	// cannot accidentally disable the IWC replay workflow.
@@ -3134,6 +3150,7 @@ void ConfigureManagedProfile(OBSBasic *mainWindow)
 		config_set_bool(user, "BasicWindow", "ReplayBufferWhileStreaming", true);
 		config_set_bool(user, "BasicWindow", "KeepReplayBufferStreamStops", false);
 	}
+#endif
 }
 
 void InstallStudio(OBSBasic *mainWindow)
@@ -3146,6 +3163,15 @@ void InstallStudio(OBSBasic *mainWindow)
 	mainWindow->EnableIwcStudioMode();
 	mainWindow->setWindowTitle(QString("ICEWIRE CAST · %1").arg(state.event.event.value("title").toString("IWC STUDIO")));
 
+#ifdef __ANDROID__
+	mainWindow->EnableOutputs(false);
+	for (const auto *name : {"streamButton", "recordButton", "replayBufferButton"}) {
+		if (auto *button = mainWindow->findChild<QPushButton *>(name)) {
+			button->setEnabled(false);
+			button->setToolTip("Streaming and recording are unavailable in this tablet preview.");
+		}
+	}
+#else
 	if (!installAutomaticService(mainWindow, state.event.ingest)) {
 		if (auto *button = mainWindow->findChild<QPushButton *>("streamButton")) {
 			button->setEnabled(false);
@@ -3186,6 +3212,7 @@ void InstallStudio(OBSBasic *mainWindow)
 		});
 		timer->start();
 	}
+#endif
 
 	if (state.event.isGame()) {
 		auto *score = new ScorebugController(mainWindow, state.event, mainWindow);
@@ -3198,9 +3225,11 @@ void InstallStudio(OBSBasic *mainWindow)
 	auto *media = new MediaLibraryController(mainWindow, state.event, mainWindow);
 	state.mediaDock = media->buildDock();
 	mainWindow->addDockWidget(Qt::LeftDockWidgetArea, state.mediaDock);
+#ifndef __ANDROID__
 	auto *replay = new InstantReplayController(mainWindow, mainWindow);
 	state.replayDock = replay->buildDock();
 	mainWindow->addDockWidget(Qt::LeftDockWidgetArea, state.replayDock);
+#endif
 	auto *comments = new CommentsController(mainWindow, state.event, mainWindow);
 	state.commentsDock = comments->buildDock();
 	mainWindow->addDockWidget(Qt::RightDockWidgetArea, state.commentsDock);
@@ -3302,6 +3331,7 @@ void InstallStudio(OBSBasic *mainWindow)
 	});
 	applyManagedIwcPolicy(mainWindow);
 
+#ifndef __ANDROID__
 	QObject::connect(mainWindow, &OBSBasic::StreamingStarted, mainWindow, [](bool) {
 		QString error;
 		runtime().cloud->call({{"action", "broadcast"}, {"eventId", runtime().event.id()}, {"status", "live"}}, &error);
@@ -3325,6 +3355,7 @@ void InstallStudio(OBSBasic *mainWindow)
 			});
 		}
 	});
+#endif
 }
 
 } // namespace Iwc
