@@ -437,7 +437,7 @@ QPaintEngine *OBSQTDisplay::paintEngine() const
 
 void OBSQTDisplay::OnMove()
 {
-	if (display)
+	if (display) {
 		obs_display_update_color_space(display);
 #ifdef __ANDROID__
 		/* 位置变了（尺寸可能没变）也要推给 Java，SurfaceView 才跟得住。 */

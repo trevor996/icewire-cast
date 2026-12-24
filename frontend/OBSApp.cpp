@@ -1902,7 +1902,7 @@ bool OBSApp::notify(QObject *receiver, QEvent *e)
 	androidResyncPreviewOnWindowToggle(receiver, e);
 #endif
 
-	if (!receiver->isWidgetType()) {
+	if (!receiver->isWidgetType())
 		goto skip;
 
 	if (e->type() != QEvent::Show)
