@@ -95,7 +95,12 @@ SourceTreeItem::SourceTreeItem(SourceTree *tree_, OBSSceneItem sceneitem_) : tre
 	switch (obs_source_load_state(sourceId)) {
 	case OBS_MODULE_DISABLED:
 	case OBS_MODULE_MISSING:
+#ifdef __ANDROID__
+		label->setStyleSheet("QLabel {color: #fff0c5;}");
+		label->setToolTip("This source is unavailable in the tablet app.");
+#else
 		label->setStyleSheet("QLabel {color: #CC0000;}");
+#endif
 		break;
 	default:
 		break;

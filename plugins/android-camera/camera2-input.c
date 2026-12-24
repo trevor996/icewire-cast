@@ -224,13 +224,13 @@ static const char *facing_name(int facing)
 {
 	switch (facing) {
 	case ACAMERA_LENS_FACING_FRONT:
-		return "前置";
+		return "Front";
 	case ACAMERA_LENS_FACING_BACK:
-		return "后置";
+		return "Rear";
 	case ACAMERA_LENS_FACING_EXTERNAL:
-		return "外接";
+		return "External";
 	default:
-		return "朝向未知";
+		return "Unknown orientation";
 	}
 }
 
@@ -1278,14 +1278,9 @@ static void close_capture(struct camera2_source *c, const char *why)
  *      "现在是前台还是后台"—— 与 e 腿那颗前后置按钮同一个形状：真相一份，别处声明。
  *      为什么必须交还：Activity 停到后台后窗口没了而设备还占着，下次进应用就是
  *      ACAMERA_ERROR_CAMERA_IN_USE（本条是 plan.md 里 P-17 立案时点名的硬约束）。
- *   2) **这一段和 activate/deactivate/update 在同一根线程上**：obs_source_video_tick 里
- *      "activate_refs 跳变就调 activate/deactivate"（obs-source.c:1440-1461）与末尾那句
- *      video_tick 是一次调用的前后脚，而它整体跑在 obs-video.c 的视频线程上。
- *      ⇒ 从这里开/拆不引入新的锁序，也不会和 update() 抢；与 c 腿那两条相机框架线程的
- *      区别正在这里（那两条不许碰源，见上面的回调注释）。
- *   3) **重开只在源 active 时做**。obs-video.c:66-71 那个循环把 tick 发给**所有**源，
- *      不看 active 也不看 showing，所以这一条得自己判 —— 漏了就会长出"没在预览里却占着相机"
- *      这种谁也看不见的占用，而 camera2_update 里躲的正是同一种状态。 */
+ *   2) The deferred update, hide callback and camera video tick run on the OBS video thread.
+ *   3) Both Program (main view) and Studio Preview (auxiliary view) increment showing refs.
+ *      Only the main view increments active refs, so visibility controls capture. */
 static void camera2_video_tick(void *data, float seconds)
 {
 	struct camera2_source *c = data;
@@ -1329,8 +1324,8 @@ static void camera2_video_tick(void *data, float seconds)
 		 * 所以这里不会当场又判一次失联（那时 capture_is_open 已经是 false）。 */
 	}
 
-	/* 4) 重开：该采、没开、源在预览里、且退避到期。 */
-	if (allowed && !capture_is_open(c) && obs_source_active(c->source) && now >= c->next_retry_ns) {
+	/* Start or retry while this source is visible in Preview or Program. */
+	if (allowed && !capture_is_open(c) && obs_source_showing(c->source) && now >= c->next_retry_ns) {
 		if (open_capture(c)) {
 			c->retry_ms = 0;
 			c->next_retry_ns = 0;
@@ -1351,7 +1346,7 @@ static void camera2_video_tick(void *data, float seconds)
 static const char *camera2_getname(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	return "内置摄像头（Camera2）";
+	return "Built-in Camera (Camera2)";
 }
 
 static void camera2_get_defaults(obs_data_t *settings)
@@ -1445,23 +1440,12 @@ static void camera2_destroy(void *data)
 	bfree(c);
 }
 
-static void camera2_activate(void *data)
+static void camera2_hide(void *data)
 {
 	struct camera2_source *c = data;
-	blog(LOG_INFO, "android-camera: 源 '%s' activate，选中相机='%s'（朝向偏好=%d）",
-	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(未指定)", c->facing_pref);
-	log_camera_bus_state("activate");
-
-	if (!open_capture(c))
-		blog(LOG_ERROR, "android-camera: 源 '%s' activate 后开不起来：%s", obs_source_get_name(c->source),
-		     c->last_error[0] ? c->last_error : "(没记下原因)");
-}
-
-static void camera2_deactivate(void *data)
-{
-	struct camera2_source *c = data;
-	blog(LOG_INFO, "android-camera: 源 '%s' deactivate", obs_source_get_name(c->source));
-	close_capture(c, "deactivate");
+	close_capture(c, "hidden");
+	c->retry_ms = 0;
+	c->next_retry_ns = 0;
 }
 
 static void camera2_update(void *data, obs_data_t *settings)
@@ -1491,14 +1475,10 @@ static void camera2_update(void *data, obs_data_t *settings)
 		       (int) c->cap_w_pref, (int) c->cap_h_pref, (int) old_flo, (int) old_fhi, (int) c->fps_lo_pref,
 		       (int) c->fps_hi_pref);
 
-	/* 换相机 = 换独占设备，只能拆了重开；正在采集才要重开，没 activate 的时候留着不动，
-	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
-	if (obs_source_active(c->source)) {
-		close_capture(c, "update");
-		if (!open_capture(c))
-			blog(LOG_ERROR, "android-camera: 源 '%s' 改设置后重开失败：%s", obs_source_get_name(c->source),
-			     c->last_error[0] ? c->last_error : "(没记下原因)");
-	}
+	/* Let the next video tick reopen capture only if the source is still showing. */
+	close_capture(c, "settings changed");
+	c->retry_ms = 0;
+	c->next_retry_ns = 0;
 }
 
 /* 属性页上的【申请相机权限】。用 add_button2 而不是 add_button —— 后者在
@@ -1513,12 +1493,12 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 	struct camera2_source *c = data;
 
 	const int r = obs_android_camera_request_permission();
-	const char *what = r == 0 ? "本来就已授予（弹窗不会出现）"
-				  : r == 1 ? "已发起，系统弹窗出来了 —— 选完后重开本属性页才会刷新"
-					   : "发起失败：拿不到 Activity，或已被系统永久拒绝（要去 设置>应用>权限 里开）";
+	const char *what = r == 0 ? "Camera permission is already granted."
+				  : r == 1 ? "After allowing camera access, reopen Properties to refresh the camera list."
+					   : "Allow camera access in Android Settings > Apps > ICEWIRE Cast > Permissions.";
 	blog(LOG_INFO, "android-camera: 属性页点【申请相机权限】，总线返回 %d —— %s", r, what);
 	if (c)
-		set_error(c, "申请权限：%s", what);
+		set_error(c, "%s", what);
 	return false;
 }
 
@@ -1532,14 +1512,14 @@ static obs_properties_t *camera2_properties(void *data)
 	 * 把用户支到错误的地方去（USB/音频那两条总线当年各踩过一次）。 */
 	if (!obs_android_camera_ready()) {
 		obs_properties_add_text(props, "bus_state",
-					"（相机权限总线未接通：宿主 App 没注册 obs_android_set_camera_host）",
+					"Camera permissions are unavailable. Reopen ICEWIRE Cast and try again.",
 					OBS_TEXT_INFO);
 	} else if (!obs_android_camera_has_permission()) {
 		obs_properties_add_text(props, "perm_state",
-					"未授予 CAMERA 权限。也可以直接点下面那个按钮再问一次；"
-					"若首启那次已经选了【不再询问】，就只能去【设置 > 应用 > OBS Studio > 权限】里打开。",
+					"Allow camera access to see a live picture. If Android no longer prompts, change "
+					"Camera permission under Android Settings > Apps > ICEWIRE Cast > Permissions.",
 					OBS_TEXT_INFO);
-		obs_properties_add_button2(props, "request_perm", "申请相机权限", on_request_permission, c);
+		obs_properties_add_button2(props, "request_perm", "Allow camera access", on_request_permission, c);
 	}
 
 	/* 属性页可能在建源之前就被打开（右键菜单→属性），那时 data 为 NULL，
@@ -1548,27 +1528,27 @@ static obs_properties_t *camera2_properties(void *data)
 	const bool own_manager = c ? false : true;
 	const int n = manager ? enum_cameras(manager, cams, MAX_CAMERAS) : -1;
 
-	obs_property_t *list = obs_properties_add_list(props, "camera_id", "相机", OBS_COMBO_TYPE_LIST,
+	obs_property_t *list = obs_properties_add_list(props, "camera_id", "Camera", OBS_COMBO_TYPE_LIST,
 						       OBS_COMBO_FORMAT_STRING);
 	if (n < 0) {
-		obs_property_list_add_string(list, "（拿不到相机清单）", "");
+		obs_property_list_add_string(list, "Camera list unavailable", "");
 	} else if (n == 0) {
-		obs_property_list_add_string(list, "（NDK 侧没有可用相机：没授权，或只有 NDK 不支持的 legacy 硬件）", "");
+		obs_property_list_add_string(list, "No Camera2 devices available", "");
 	} else {
 		for (int i = 0; i < n; i++) {
 			char text[CAMERA_ID_LEN + 96];
-			snprintf(text, sizeof(text), "%s '%s'（转角 %d°）", facing_name(cams[i].facing), cams[i].id,
+			snprintf(text, sizeof(text), "%s camera %s (%d degrees)", facing_name(cams[i].facing), cams[i].id,
 				 cams[i].orientation);
 			obs_property_list_add_string(list, text, cams[i].id);
 		}
-		obs_property_list_add_string(list, "（自动：按下面的朝向偏好挑第一台）", "");
+		obs_property_list_add_string(list, "Automatic (use preferred facing)", "");
 	}
 
-	obs_property_t *facing = obs_properties_add_list(props, "facing", "朝向偏好", OBS_COMBO_TYPE_LIST,
+	obs_property_t *facing = obs_properties_add_list(props, "facing", "Preferred facing", OBS_COMBO_TYPE_LIST,
 							 OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(facing, "不挑", -1);
-	obs_property_list_add_int(facing, "后置", ACAMERA_LENS_FACING_BACK);
-	obs_property_list_add_int(facing, "前置", ACAMERA_LENS_FACING_FRONT);
+	obs_property_list_add_int(facing, "Any", -1);
+	obs_property_list_add_int(facing, "Rear", ACAMERA_LENS_FACING_BACK);
+	obs_property_list_add_int(facing, "Front", ACAMERA_LENS_FACING_FRONT);
 
 	/* d 腿的两张下拉只列设备表里的档 —— 用的就是开采集时那同一把尺子（choose_camera +
 	 * read_camera_caps），所以"属性里列得出来的"和"开采集开得出来的"必然是同一批。读表只要
@@ -1583,9 +1563,9 @@ static obs_properties_t *camera2_properties(void *data)
 	}
 
 	char auto_size[96];
-	snprintf(auto_size, sizeof(auto_size), "（自动：%d×%d 以内挑最大的一档）", CAP_MAX_WIDTH, CAP_MAX_HEIGHT);
+	snprintf(auto_size, sizeof(auto_size), "Automatic (up to %dx%d)", CAP_MAX_WIDTH, CAP_MAX_HEIGHT);
 
-	obs_property_t *sizes = obs_properties_add_list(props, "cap_size", "分辨率", OBS_COMBO_TYPE_LIST,
+	obs_property_t *sizes = obs_properties_add_list(props, "cap_size", "Resolution", OBS_COMBO_TYPE_LIST,
 						     OBS_COMBO_FORMAT_STRING);
 	if (have_caps && caps.num_sizes > 0) {
 		obs_property_list_add_string(sizes, auto_size, "");
@@ -1593,38 +1573,38 @@ static obs_properties_t *camera2_properties(void *data)
 			char label[96];
 			char val[32];
 			snprintf(val, sizeof(val), "%dx%d", (int) caps.w[i], (int) caps.h[i]);
-			snprintf(label, sizeof(label), "%s（%.1f MP）", val,
+			snprintf(label, sizeof(label), "%s (%.1f MP)", val,
 				 (double) caps.w[i] * (double) caps.h[i] / 1000000.0);
 			obs_property_list_add_string(sizes, label, val);
 		}
 	} else {
-		obs_property_list_add_string(sizes, "（自动：这台读不到尺寸表，只能自动）", "");
+		obs_property_list_add_string(sizes, "Automatic", "");
 	}
 
-	obs_property_t *fpsl = obs_properties_add_list(props, "fps", "帧率", OBS_COMBO_TYPE_LIST,
+	obs_property_t *fpsl = obs_properties_add_list(props, "fps", "Frame rate", OBS_COMBO_TYPE_LIST,
 						     OBS_COMBO_FORMAT_STRING);
 	if (have_caps && caps.num_fps > 0) {
-		obs_property_list_add_string(fpsl, "（自动：表里帧率上限最高的一档）", "");
+		obs_property_list_add_string(fpsl, "Automatic (highest supported)", "");
 		for (int i = 0; i < caps.num_fps; i++) {
 			char label[96];
 			char val[24];
 			snprintf(val, sizeof(val), "%d-%d", (int) caps.fps_lo[i], (int) caps.fps_hi[i]);
 			if (caps.fps_lo[i] == caps.fps_hi[i])
-				snprintf(label, sizeof(label), "%s fps（定帧）", val);
+				snprintf(label, sizeof(label), "%s fps (fixed)", val);
 			else
-				snprintf(label, sizeof(label), "%s fps（AE 在这个区间里自己降）", val);
+				snprintf(label, sizeof(label), "%s fps (variable)", val);
 			obs_property_list_add_string(fpsl, label, val);
 		}
 	} else {
-		obs_property_list_add_string(fpsl, "（自动：这台没给 AE 帧率表，按设备默认跑）", "");
+		obs_property_list_add_string(fpsl, "Automatic (device default)", "");
 	}
 
 	/* 色彩矩阵留成可改的，是因为"Android 相机给的 8bit YUV 到底算不算 limited range"这件事
 	 * 只有真机能定（见 push_frame 那段注释与 plan.md 里 uvc-input 那条同源待办）。
 	 * 默认值写死成 DEFAULT，撞色偏时不用重打包。 */
-	obs_property_t *cs = obs_properties_add_list(props, "colorspace", "色彩矩阵", OBS_COMBO_TYPE_LIST,
+	obs_property_t *cs = obs_properties_add_list(props, "colorspace", "Color space", OBS_COMBO_TYPE_LIST,
 						     OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(cs, "自动（按 Rec. 709）", VIDEO_CS_DEFAULT);
+	obs_property_list_add_int(cs, "Automatic (Rec. 709)", VIDEO_CS_DEFAULT);
 	obs_property_list_add_int(cs, "Rec. 601", VIDEO_CS_601);
 	obs_property_list_add_int(cs, "Rec. 709", VIDEO_CS_709);
 
@@ -1636,17 +1616,16 @@ static obs_properties_t *camera2_properties(void *data)
 		if (c->s.fps_hi > 0)
 			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps", (int) c->s.fps_lo, (int) c->s.fps_hi);
 		else
-			snprintf(asked_fps, sizeof(asked_fps), "默认帧率");
+			snprintf(asked_fps, sizeof(asked_fps), "default frame rate");
 		if (c->s.reader && c->s.session)
 			snprintf(state, sizeof(state),
-				 "正在采集：%dx%d %s（都是向设备要的值，设备可能圆整），已送出 %llu 帧，丢弃 %llu 帧"
-				 " —— 这一行是打开本对话框时的快照，只在第一帧到手时刷新一次。",
+				 "Capturing at requested %dx%d, %s. Frames received %llu, dropped %llu.",
 				 (int) c->s.width, (int) c->s.height, asked_fps, (unsigned long long) c->frames_out,
 				 (unsigned long long) c->frames_dropped);
 		else if (c->last_error[0])
-			snprintf(state, sizeof(state), "没在采集。最后一次失败原因：%s", c->last_error);
+			snprintf(state, sizeof(state), "Camera is not capturing. Last error: %s", c->last_error);
 		else
-			snprintf(state, sizeof(state), "没在采集（源未 activate）。已送出 %llu 帧，丢弃 %llu 帧",
+			snprintf(state, sizeof(state), "Camera is idle. Frames received %llu, dropped %llu.",
 				 (unsigned long long) c->frames_out, (unsigned long long) c->frames_dropped);
 		obs_properties_add_text(props, "cap_state", state, OBS_TEXT_INFO);
 	}
@@ -1666,11 +1645,8 @@ struct obs_source_info camera2_input_info = {
 	.get_name = camera2_getname,
 	.create = camera2_create,
 	.destroy = camera2_destroy,
-	.activate = camera2_activate,
-	.deactivate = camera2_deactivate,
-	/* f 腿的驱动：交还/重开/失联重建全在这一拍里（见 camera2_video_tick 上面那三条规矩）。
-	 * 它必须挂在 video_tick 而不是别的钩子上 —— 源没有"面变了"这类回调，而视频线程
-	 * 是唯一一根既天天回来、又已经被允许碰采集句柄的线程。 */
+	.hide = camera2_hide,
+	/* The OBS video thread owns camera start, foreground recovery and frame-stall retries. */
 	.video_tick = camera2_video_tick,
 	.update = camera2_update,
 	.get_defaults = camera2_get_defaults,

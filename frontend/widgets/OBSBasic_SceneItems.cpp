@@ -866,8 +866,13 @@ QMenu *OBSBasic::CreateAddSourcePopupMenu()
 
 	addSource(popup, "scene", Str("Basic.Scene"));
 
+#ifdef __ANDROID__
+	QAction *iwcCamera = new QAction("Wireless IWC Camera", this);
+	iwcCamera->setToolTip("Wireless phone feeds are unavailable in the Android studio");
+#else
 	QAction *iwcCamera = new QAction("Add IWC Camera", this);
 	iwcCamera->setToolTip("Pair a crew phone and add its live camera feed to Preview");
+#endif
 	connect(iwcCamera, &QAction::triggered, this, [this]() { Iwc::ShowCameraSourceDialog(this); });
 	popup->addSeparator();
 	popup->addAction(iwcCamera);

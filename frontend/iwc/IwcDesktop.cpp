@@ -79,8 +79,13 @@ extern QCef *cef;
 #endif
 
 #ifdef __ANDROID__
+#include <atomic>
+#include <QFontMetrics>
+#include <QImage>
 #include <QJniEnvironment>
 #include <QJniObject>
+#include <QScrollArea>
+#include <QScroller>
 #endif
 
 #include <algorithm>
@@ -89,6 +94,18 @@ extern QCef *cef;
 #include <functional>
 
 namespace {
+
+#ifdef __ANDROID__
+QScrollArea *tabletScrollPanel(QWidget *content)
+{
+	auto *scroll = new QScrollArea;
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setWidgetResizable(true);
+	scroll->setWidget(content);
+	QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+	return scroll;
+}
+#endif
 
 #ifndef IWC_APP_VERSION
 #define IWC_APP_VERSION "1.2.0"
@@ -1295,6 +1312,100 @@ void styleColorButton(QPushButton *button, const QString &value)
 	button->setStyleSheet(QString("background:%1;color:%2;border:1px solid #5c6a74;font-weight:800").arg(background, foreground));
 }
 
+#ifdef __ANDROID__
+constexpr auto kAndroidScorebugTextId = "iwc_android_scorebug_text";
+
+struct AndroidScorebugText {
+	QString value;
+	int size = 0;
+	uint32_t color = 0;
+	gs_texture_t *texture = nullptr;
+	std::atomic_uint32_t width{0};
+	std::atomic_uint32_t height{0};
+};
+
+void updateAndroidScorebugText(void *data, obs_data_t *settings)
+{
+	auto &source = *static_cast<AndroidScorebugText *>(data);
+	const QString text = QString::fromUtf8(obs_data_get_string(settings, "text"));
+	const auto size = static_cast<int>(std::clamp<int64_t>(obs_data_get_int(settings, "size"), 1, 128));
+	const auto color = static_cast<uint32_t>(obs_data_get_int(settings, "color"));
+	if (source.value == text && source.size == size && source.color == color)
+		return;
+
+	QImage image;
+	if (!text.isEmpty()) {
+		QFont font(QStringLiteral("sans-serif"));
+		font.setPixelSize(size);
+		font.setWeight(QFont::DemiBold);
+		const QRect bounds = QFontMetrics(font).tightBoundingRect(text);
+		if (!bounds.isEmpty()) {
+			image = QImage(bounds.size(), QImage::Format_RGBA8888);
+			if (image.isNull())
+				return;
+			image.fill(Qt::transparent);
+			QPainter painter(&image);
+			painter.setRenderHint(QPainter::TextAntialiasing);
+			painter.setFont(font);
+			painter.setPen(QColor(color & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff, color >> 24));
+			painter.drawText(-bounds.topLeft(), text);
+		}
+	}
+
+	obs_enter_graphics();
+	gs_texture_t *texture = nullptr;
+	if (!image.isNull()) {
+		const auto *pixels = image.constBits();
+		texture = gs_texture_create(image.width(), image.height(), GS_RGBA, 1, &pixels, 0);
+	}
+	if (texture || image.isNull()) {
+		gs_texture_destroy(source.texture);
+		source.texture = texture;
+		source.width = image.width();
+		source.height = image.height();
+		source.value = text;
+		source.size = size;
+		source.color = color;
+	}
+	obs_leave_graphics();
+}
+
+void registerAndroidScorebugText()
+{
+	obs_source_info info{};
+	info.id = kAndroidScorebugTextId;
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB | OBS_SOURCE_CAP_DISABLED;
+	info.icon_type = OBS_ICON_TYPE_TEXT;
+	info.get_name = [](void *) { return "ICEWIRE Scorebug Text"; };
+	info.create = [](obs_data_t *settings, obs_source_t *) -> void * {
+		auto *source = new AndroidScorebugText;
+		updateAndroidScorebugText(source, settings);
+		return source;
+	};
+	info.destroy = [](void *data) {
+		auto *source = static_cast<AndroidScorebugText *>(data);
+		obs_enter_graphics();
+		gs_texture_destroy(source->texture);
+		obs_leave_graphics();
+		delete source;
+	};
+	info.get_width = [](void *data) { return static_cast<AndroidScorebugText *>(data)->width.load(); };
+	info.get_height = [](void *data) { return static_cast<AndroidScorebugText *>(data)->height.load(); };
+	info.update = updateAndroidScorebugText;
+	info.video_render = [](void *data, gs_effect_t *effect) {
+		const auto &source = *static_cast<AndroidScorebugText *>(data);
+		if (!source.texture || !effect)
+			return;
+		gs_blend_state_push();
+		gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+					   GS_BLEND_INVSRCALPHA);
+		obs_source_draw(source.texture, 0, 0, 0, 0, false);
+		gs_blend_state_pop();
+	};
+	obs_register_source(&info);
+}
+#else
 OBSDataAutoRelease textSettings(const QString &text, int size, uint32_t color = 0xFFFFFFFFu)
 {
 	OBSDataAutoRelease settings = obs_data_create();
@@ -1322,20 +1433,37 @@ OBSDataAutoRelease textSettings(const QString &text, int size, uint32_t color = 
 	return settings;
 }
 
+#endif
+
 OBSSourceAutoRelease createOrUpdateText(const char *name, const QString &text, int size,
 					uint32_t color = 0xFFFFFFFFu)
 {
 	OBSSourceAutoRelease source = obs_get_source_by_name(name);
-	OBSDataAutoRelease settings = textSettings(text, size, color);
-	if (source) {
-		obs_source_update(source, settings);
-		return source;
+#ifdef __ANDROID__
+	constexpr auto textSourceId = kAndroidScorebugTextId;
+	if (source && qstrcmp(obs_source_get_id(source), textSourceId) != 0) {
+		// Free the name before replacing the saved desktop-only text placeholder.
+		const QByteArray legacyName = QByteArray(name) + " (legacy)";
+		obs_source_set_name(source, legacyName.constData());
+		obs_source_remove(source);
+		source = nullptr;
 	}
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_string(settings, "text", text.toUtf8().constData());
+	obs_data_set_int(settings, "size", size);
+	obs_data_set_int(settings, "color", color);
+#else
+	OBSDataAutoRelease settings = textSettings(text, size, color);
 #ifdef _WIN32
 	constexpr auto textSourceId = "text_gdiplus";
 #else
 	constexpr auto textSourceId = "text_ft2_source";
 #endif
+#endif
+	if (source) {
+		obs_source_update(source, settings);
+		return source;
+	}
 	return OBSSourceAutoRelease(obs_source_create(textSourceId, name, settings, nullptr));
 }
 
@@ -1718,7 +1846,11 @@ QWidget#iwcRoot QTabBar::tab:selected{background:#18242d;color:#fff;border-botto
 		connect(powerClear, &QPushButton::clicked, this, [this] { powerPlaySeconds = 0; powerPlayRunning = false; powerPlayTeam->setCurrentIndex(0); powerPlayClockEdit->setText("00:00"); pushPowerPlay(); });
 		gameLayout->addWidget(powerBox);
 		gameLayout->addStretch();
+#ifdef __ANDROID__
+		tabs->addTab(tabletScrollPanel(gamePage), "GAME");
+#else
 		tabs->addTab(gamePage, "GAME");
+#endif
 
 		auto *lookPage = new QWidget;
 		auto *lookLayout = new QVBoxLayout(lookPage);
@@ -1804,7 +1936,11 @@ QWidget#iwcRoot QTabBar::tab:selected{background:#18242d;color:#fff;border-botto
 		display->addWidget(scale, 2, 1);
 		lookLayout->addWidget(displayBox);
 		lookLayout->addStretch();
+#ifdef __ANDROID__
+		tabs->addTab(tabletScrollPanel(lookPage), "LOOK");
+#else
 		tabs->addTab(lookPage, "LOOK");
+#endif
 		layout->addWidget(tabs);
 		for (QObject *control : {static_cast<QObject *>(enabled), static_cast<QObject *>(position), static_cast<QObject *>(scale), static_cast<QObject *>(templateBox), static_cast<QObject *>(sponsorVisible), static_cast<QObject *>(sponsor)}) {
 			if (auto *check = qobject_cast<QCheckBox *>(control)) connect(check, &QCheckBox::toggled, this, &ScorebugController::pushDisplay);
@@ -3073,16 +3209,25 @@ const EventContext &eventContext()
 
 void ShowCameraSourceDialog(OBSBasic *mainWindow)
 {
+#ifdef __ANDROID__
+	QMessageBox::information(mainWindow, "Wireless IWC Camera",
+				 "Wireless phone feeds are unavailable in the Android studio. "
+				 "Use Sources > Add > Built-in Camera (Camera2) to capture from this tablet.");
+#else
 	if (!mainWindow || runtime().event.id().isEmpty() || !runtime().cloud) {
 		QMessageBox::information(mainWindow, "Add IWC Camera", "Open an ICEWIRE event before adding a phone camera source.");
 		return;
 	}
 	CameraSourceDialog dialog(mainWindow);
 	dialog.exec();
+#endif
 }
 
 bool RunStartupWorkflow()
 {
+#ifdef __ANDROID__
+	registerAndroidScorebugText();
+#endif
 	auto &state = runtime();
 	state.cloud = std::make_unique<CloudClient>();
 	QString restoreError;
@@ -3246,6 +3391,79 @@ void InstallStudio(OBSBasic *mainWindow)
 	auto *controlsDock = mainWindow->findChild<QDockWidget *>("controlsDock");
 	if (transitionsDock)
 		transitionsDock->hide();
+#ifdef __ANDROID__
+	if (controlsDock)
+		controlsDock->hide();
+	if (scenesDock && sourcesDock && mixerDock) {
+		for (auto *dock : {scenesDock, sourcesDock, mixerDock, state.mediaDock.data(), state.leagueBoardDock.data()}) {
+			if (dock)
+				mainWindow->removeDockWidget(dock);
+		}
+
+		// Keep both source toolbars visible and give the bottom rack the full window width.
+		mainWindow->setCorner(Qt::BottomRightCorner, Qt::BottomDockWidgetArea);
+		mainWindow->addDockWidget(Qt::BottomDockWidgetArea, scenesDock);
+		mainWindow->splitDockWidget(scenesDock, sourcesDock, Qt::Horizontal);
+		mixerDock->setWindowTitle("Audio");
+		mainWindow->tabifyDockWidget(scenesDock, mixerDock);
+		mixerDock->show();
+		if (state.mediaDock) {
+			state.mediaDock->setWindowTitle("Media");
+			state.mediaDock->setMaximumWidth(QWIDGETSIZE_MAX);
+			mainWindow->tabifyDockWidget(sourcesDock, state.mediaDock);
+			state.mediaDock->show();
+		}
+		if (state.leagueBoardDock) {
+			state.leagueBoardDock->setWindowTitle("League Board");
+			mainWindow->tabifyDockWidget(sourcesDock, state.leagueBoardDock);
+			state.leagueBoardDock->show();
+		}
+		scenesDock->show();
+		sourcesDock->show();
+		scenesDock->raise();
+		sourcesDock->raise();
+	}
+	state.commentsDock->setWindowTitle("Comments");
+	const auto *screen = mainWindow->screen();
+	const bool stackRightRail = screen && screen->availableGeometry().height() >= 600;
+	if (state.scoreDock) {
+		state.scoreDock->setWindowTitle("Score Bug");
+		if (stackRightRail) {
+			mainWindow->removeDockWidget(state.commentsDock);
+			mainWindow->splitDockWidget(state.scoreDock, state.commentsDock, Qt::Vertical);
+		} else {
+			mainWindow->tabifyDockWidget(state.scoreDock, state.commentsDock);
+		}
+		state.commentsDock->show();
+		state.scoreDock->show();
+		state.scoreDock->raise();
+	} else {
+		state.commentsDock->show();
+	}
+	mainWindow->setTabPosition(Qt::BottomDockWidgetArea, QTabWidget::North);
+	mainWindow->setTabPosition(Qt::RightDockWidgetArea, QTabWidget::North);
+
+	QTimer::singleShot(0, mainWindow, [mainWindow, scenesDock, sourcesDock, stackRightRail] {
+		const auto *screen = mainWindow->screen();
+		if (!screen)
+			return;
+		const QRect usable = screen->availableGeometry();
+		mainWindow->showMaximized();
+		if (scenesDock && sourcesDock) {
+			mainWindow->resizeDocks({scenesDock, sourcesDock},
+						{usable.width() * 40 / 100, usable.width() * 60 / 100}, Qt::Horizontal);
+			const int rackHeight = std::clamp(usable.height() * 30 / 100, 150, 230);
+			mainWindow->resizeDocks({scenesDock, sourcesDock}, {rackHeight, rackHeight}, Qt::Vertical);
+		}
+		if (auto *rightDock = runtime().scoreDock ? runtime().scoreDock.data() : runtime().commentsDock.data()) {
+			const int width = std::clamp(usable.width() * 25 / 100, 270, 310);
+			mainWindow->resizeDocks({rightDock}, {width}, Qt::Horizontal);
+		}
+		if (stackRightRail && runtime().scoreDock && runtime().commentsDock) {
+			mainWindow->resizeDocks({runtime().scoreDock, runtime().commentsDock}, {230, 190}, Qt::Vertical);
+		}
+	});
+#else
 	if (scenesDock && sourcesDock && mixerDock && controlsDock) {
 		for (auto *dock : {scenesDock, sourcesDock, mixerDock, controlsDock})
 			mainWindow->removeDockWidget(dock);
@@ -3329,6 +3547,7 @@ void InstallStudio(OBSBasic *mainWindow)
 		// pixel size from another monitor.
 		mainWindow->showMaximized();
 	});
+#endif
 	applyManagedIwcPolicy(mainWindow);
 
 #ifndef __ANDROID__

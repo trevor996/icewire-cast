@@ -13,6 +13,7 @@
 #include <android/native_window_jni.h>
 #include <android/log.h>
 
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <jni.h>
@@ -32,6 +33,12 @@ static QJniObject hostActivity()
 						  "()Landroid/app/Activity;");
 }
 
+static QJniObject displayHost(int slot)
+{
+	return QJniObject::callStaticObjectMethod(kDisplayHostClass, "forSlot",
+						  "(I)Lcom/obsproject/studio/ObsDisplayHost;", slot);
+}
+
 static QString jstringToQString(const QJniObject &s)
 {
 	if (!s.isValid())
@@ -39,14 +46,14 @@ static QString jstringToQString(const QJniObject &s)
 	return s.toString();
 }
 
-static int callInt(const char *method)
+static int callInt(const QJniObject &host, const char *method)
 {
-	return QJniObject::callStaticMethod<jint>(kDisplayHostClass, method, "()I");
+	return host.callMethod<jint>(method, "()I");
 }
 
-static QString callString(const char *method)
+static QString callString(const QJniObject &host, const char *method)
 {
-	return jstringToQString(QJniObject::callStaticObjectMethod(kDisplayHostClass, method, "()Ljava/lang/String;"));
+	return jstringToQString(host.callObjectMethod(method, "()Ljava/lang/String;"));
 }
 
 /* 和 ObsDisplayHost.java 里的 TAG 同一个字符串：一条 `logcat -s OBS-display` 就能把
@@ -65,15 +72,18 @@ void obsAndroidDisplayLog(const char *fmt, ...)
 	blog(LOG_INFO, "%s: %s", kDisplayTag, buf);
 }
 
-int obsAndroidDisplaySerial()
+int obsAndroidDisplaySerial(int slot)
 {
-	return (int)QJniObject::callStaticMethod<jint>(kDisplayHostClass, "surfaceSerial", "()I");
+	return (int)displayHost(slot).callMethod<jint>("surfaceSerial", "()I");
 }
 
 bool obsAndroidDisplaySetVisible(bool visible)
 {
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(kDisplayHostClass, "setVisible", "(Z)Z",
-								   visible ? JNI_TRUE : JNI_FALSE);
+	const auto *previewOwner = qobject_cast<QWidget *>(obsAndroidDisplayLifecycleOwner(0));
+	const jboolean preview = displayHost(0).callMethod<jboolean>("setVisible", "(Z)Z", visible);
+	const jboolean program = displayHost(1).callMethod<jboolean>(
+		"setVisible", "(Z)Z", visible && !(previewOwner && previewOwner->isWindow()));
+	const bool ok = preview || program;
 	/* Java 只在状态真的变了才动 view（幂等），所以这里每打一条就是实打实的一轮藏/露；
 	 * false 表示"没有视图可动"（还没 attach 或已 detach），不是错误 —— 例如主窗口还没
 	 * 建好预览时就有模态框弹出。 */
@@ -98,12 +108,15 @@ bool obsAndroidDisplaySetVisible(bool visible)
  * obs_display_destroy / 重建在 OBSQTDisplay 注册的回调里、于 Qt 主线程跑。 */
 
 static std::mutex g_lifecycleMutex;
-static QPointer<QObject> g_lifecycleCtx; // 跑在 Qt 主线程的对象（OBSQTDisplay）
-static std::function<void(int)> g_onSurfaceEvent;
-/* B-7 甲：被抢占之后挂起的那一位。只留一层 —— 要的是"主预览 ↔ 投影仪"来回倒手，
- * 第二个投影仪来抢时宁可让它没面，也不要把手上这位忘掉（忘了就再也回不去）。 */
-static QPointer<QObject> g_parkedCtx;
-static std::function<void(int)> g_onParkedEvent;
+
+struct DisplayLifecycle {
+	QPointer<QObject> owner;
+	std::function<void(int)> onSurfaceEvent;
+	QPointer<QObject> parkedOwner;
+	std::function<void(int)> onParkedEvent;
+};
+
+static std::array<DisplayLifecycle, 2> lifecycleSlots;
 
 static void postSurfaceEventTo(QObject *ctx, const std::function<void(int)> &fn, int what)
 {
@@ -113,35 +126,32 @@ static void postSurfaceEventTo(QObject *ctx, const std::function<void(int)> &fn,
 	QMetaObject::invokeMethod(ctx, [fn, what] { fn(what); }, Qt::QueuedConnection);
 }
 
-static void postSurfaceEvent(int what)
+static void postSurfaceEvent(int slot, int what)
 {
-	QObject *ctx = nullptr;
-	std::function<void(int)> fn;
-	{
-		std::lock_guard<std::mutex> lk(g_lifecycleMutex);
-		if (!g_lifecycleCtx)
-			return;
-		ctx = g_lifecycleCtx.data();
-		fn = g_onSurfaceEvent;
-	}
-	postSurfaceEventTo(ctx, fn, what);
+	std::lock_guard<std::mutex> lk(g_lifecycleMutex);
+	const auto &lifecycle = lifecycleSlots[slot];
+	postSurfaceEventTo(lifecycle.owner, lifecycle.onSurfaceEvent, what);
 }
 
-static void jniSurfaceEvent(JNIEnv *, jclass, jint what)
+static void jniSurfaceEvent(JNIEnv *, jclass, jint slot, jint what)
 {
-	postSurfaceEvent((int) what);
+	if (slot >= 0 && size_t(slot) < lifecycleSlots.size())
+		postSurfaceEvent(slot, what);
 }
 
 /* B-5：把 Java SurfaceView 收到的触摸转成 Qt 鼠标事件投给预览控件（OBSBasicPreview，也就是
- * g_lifecycleCtx 那个 widget）。native 在 Android UI 线程被调 → 投递到 Qt 主线程再 sendEvent：
+ * lifecycle.owner 那个 widget）。native 在 Android UI 线程被调 → 投递到 Qt 主线程再 sendEvent：
  * 一来要读 widget 的 devicePixelRatioF() 把物理像素换成逻辑坐标，二来 Qt 事件必须在它自己的
  * 线程派发。SurfaceView zOrderOnTop 盖住预览区、把真触摸吞了，不转发的话 Qt 侧永远收不到。 */
-static void jniTouch(JNIEnv *, jclass, jint action, jfloat xPx, jfloat yPx)
+static void jniTouch(JNIEnv *, jclass, jint slot, jint action, jfloat xPx, jfloat yPx)
 {
+	if (slot < 0 || size_t(slot) >= lifecycleSlots.size())
+		return;
 	QPointer<QObject> ctx;
 	{
 		std::lock_guard<std::mutex> lk(g_lifecycleMutex);
-		ctx = g_lifecycleCtx;
+		auto &lifecycle = lifecycleSlots[slot];
+		ctx = lifecycle.owner;
 	}
 	if (!ctx)
 		return;
@@ -196,8 +206,8 @@ static void jniTouch(JNIEnv *, jclass, jint action, jfloat xPx, jfloat yPx)
 }
 
 static const JNINativeMethod kSurfaceNatives[] = {
-	{(char *) "nativeSurfaceEvent", (char *) "(I)V", (void *) jniSurfaceEvent},
-	{(char *) "nativeTouch", (char *) "(IFF)V", (void *) jniTouch},
+	{(char *) "nativeSurfaceEvent", (char *) "(II)V", (void *) jniSurfaceEvent},
+	{(char *) "nativeTouch", (char *) "(IIFF)V", (void *) jniTouch},
 };
 
 static void ensureSurfaceNativesRegistered()
@@ -231,80 +241,82 @@ static void ensureSurfaceNativesRegistered()
 /* 认领两个入口共用的实现。preempt=false 就是 B-8 的原语义（槽里有人就拒）；preempt=true 是
  * B-7 甲：把现任主人挂起、自己上位，并在**解锁之后**给它发 Revoked（在锁里发会当场回调进
  * OBSQTDisplay::releaseDisplay，那条又要拿同一把锁 → 自锁）。 */
-static bool claimCommon(QObject *ctx, std::function<void(int)> onSurfaceEvent, bool preempt)
+static bool claimCommon(int slot, QObject *ctx, std::function<void(int)> onSurfaceEvent, bool preempt)
 {
 	QPointer<QObject> revokedCtx;
 	std::function<void(int)> revokedFn;
 
 	{
 		std::lock_guard<std::mutex> lk(g_lifecycleMutex);
+		auto &lifecycle = lifecycleSlots[slot];
 
-		if (g_lifecycleCtx && g_lifecycleCtx.data() != ctx) {
+		if (lifecycle.owner && lifecycle.owner.data() != ctx) {
 			if (!preempt) {
 				obsAndroidDisplayLog("B-8 认领被拒：槽里是 ctx=%p，这次来的 %p 不是预览面的主人 —— 不 attach",
-						     (void *)g_lifecycleCtx.data(), (void *)ctx);
+						     (void *)lifecycle.owner.data(), (void *)ctx);
 				return false;
 			}
-			if (g_parkedCtx) {
+			if (lifecycle.parkedOwner) {
 				obsAndroidDisplayLog("B-7 抢占被拒：槽里 %p、挂起的还有 %p —— 只支持一层倒手，第二个投影仪不给面",
-						     (void *)g_lifecycleCtx.data(), (void *)g_parkedCtx.data());
+						     (void *)lifecycle.owner.data(), (void *)lifecycle.parkedOwner.data());
 				return false;
 			}
-			revokedCtx = g_lifecycleCtx;
-			revokedFn = g_onSurfaceEvent;
-			g_parkedCtx = revokedCtx;
-			g_onParkedEvent = revokedFn;
-			obsAndroidDisplayLog("B-7 让位：现任主人 %p 挂起，新主人 %p 接管（面只有一块）",
+			revokedCtx = lifecycle.owner;
+			revokedFn = lifecycle.onSurfaceEvent;
+			lifecycle.parkedOwner = revokedCtx;
+			lifecycle.onParkedEvent = revokedFn;
+			obsAndroidDisplayLog("B-7 让位：现任主人 %p 挂起，新主人 %p 接管（共享预览槽）",
 					     (void *)revokedCtx.data(), (void *)ctx);
 		}
 
-		g_lifecycleCtx = ctx;
-		g_onSurfaceEvent = std::move(onSurfaceEvent);
+		lifecycle.owner = ctx;
+		lifecycle.onSurfaceEvent = std::move(onSurfaceEvent);
 	}
 
-	if (revokedCtx)
-		postSurfaceEventTo(revokedCtx.data(), revokedFn, ObsAndroidSurfaceRevoked);
+	if (revokedCtx && revokedFn)
+		revokedFn(ObsAndroidSurfaceRevoked);
 
 	obsAndroidDisplayLog("B-8 claimLifecycle ctx=%p（%s）", (void *)ctx, preempt ? "抢占接管" : "已认领");
 	return true;
 }
 
-bool obsAndroidDisplayClaimLifecycle(QObject *ctx, std::function<void(int)> onSurfaceEvent)
+bool obsAndroidDisplayClaimLifecycle(int slot, QObject *ctx, std::function<void(int)> onSurfaceEvent)
 {
-	return claimCommon(ctx, std::move(onSurfaceEvent), false);
+	return claimCommon(slot, ctx, std::move(onSurfaceEvent), false);
 }
 
-bool obsAndroidDisplayClaimLifecyclePreemptive(QObject *ctx, std::function<void(int)> onSurfaceEvent)
+bool obsAndroidDisplayClaimLifecyclePreemptive(int slot, QObject *ctx, std::function<void(int)> onSurfaceEvent)
 {
-	return claimCommon(ctx, std::move(onSurfaceEvent), true);
+	return claimCommon(slot, ctx, std::move(onSurfaceEvent), true);
 }
 
-void obsAndroidDisplayReleaseLifecycle(QObject *ctx)
+void obsAndroidDisplayReleaseLifecycle(int slot, QObject *ctx)
 {
 	QPointer<QObject> promoteCtx;
 	std::function<void(int)> promoteFn;
 
 	{
 		std::lock_guard<std::mutex> lk(g_lifecycleMutex);
+		auto &lifecycle = lifecycleSlots[slot];
 
-		if (g_lifecycleCtx && g_lifecycleCtx.data() != ctx) {
+		if (lifecycle.owner && lifecycle.owner.data() != ctx) {
 			obsAndroidDisplayLog("B-8 releaseLifecycle %p 不是槽主（%p），不清", (void *)ctx,
-					     (void *)g_lifecycleCtx.data());
+					     (void *)lifecycle.owner.data());
 			return;
 		}
 
-		g_lifecycleCtx = nullptr;
-		g_onSurfaceEvent = nullptr;
+		lifecycle.owner = nullptr;
+		lifecycle.onSurfaceEvent = nullptr;
 
-		if (g_parkedCtx) {
-			promoteCtx = g_parkedCtx;
-			promoteFn = g_onParkedEvent;
-			g_parkedCtx = nullptr;
-			g_onParkedEvent = nullptr;
+		if (lifecycle.parkedOwner) {
+			promoteCtx = lifecycle.parkedOwner;
+			promoteFn = lifecycle.onParkedEvent;
+			lifecycle.parkedOwner = nullptr;
+			lifecycle.onParkedEvent = nullptr;
 			/* 先把槽还回去再发门铃：它收到 Granted 后重跑 CreateDisplay，那条会再 claim 一次，
 			 * 槽里已经是自己才不会被拒。 */
-			g_lifecycleCtx = promoteCtx;
-			g_onSurfaceEvent = promoteFn;
+			lifecycle.owner = promoteCtx;
+			lifecycle.onSurfaceEvent = promoteFn;
 		}
 	}
 
@@ -317,22 +329,19 @@ void obsAndroidDisplayReleaseLifecycle(QObject *ctx)
 	obsAndroidDisplayLog("B-8 releaseLifecycle ctx=0x0（解绑，之后的 surface 事件没人接）");
 }
 
-bool obsAndroidDisplayIsLifecycleOwner(QObject *ctx)
+bool obsAndroidDisplayIsLifecycleOwner(int slot, QObject *ctx)
 {
 	std::lock_guard<std::mutex> lk(g_lifecycleMutex);
-
-	/* 槽空着的时候谁都算主人：那时没有任何预览面需要保护，摘面是安全的。 */
-	return !g_lifecycleCtx || g_lifecycleCtx.data() == ctx;
+	return lifecycleSlots[slot].owner.data() == ctx;
 }
 
-QObject *obsAndroidDisplayLifecycleOwner()
+QObject *obsAndroidDisplayLifecycleOwner(int slot)
 {
 	std::lock_guard<std::mutex> lk(g_lifecycleMutex);
-
-	return g_lifecycleCtx.data();
+	return lifecycleSlots[slot].owner.data();
 }
 
-bool obsAndroidDisplayAttach(int x, int y, int w, int h, QString *detail)
+bool obsAndroidDisplayAttach(int slot, int x, int y, int w, int h, QString *detail)
 {
 	// 在真正 attach（→ 首个 surfaceCreated 回调）之前把 native 方法绑好，免得 Java 那头
 	// 调未注册的原生方法抛 UnsatisfiedLinkError。call_once，注册一次即可。
@@ -345,18 +354,18 @@ bool obsAndroidDisplayAttach(int x, int y, int w, int h, QString *detail)
 		return false;
 	}
 
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(kDisplayHostClass, "attach",
+	const jboolean ok = displayHost(slot).callMethod<jboolean>("attach",
 								   "(Landroid/app/Activity;IIII)Z",
 								   act.object<jobject>(), x, y, w, h);
 	if (detail) {
-		const QString status = obsAndroidDisplayStatus();
+		const QString status = obsAndroidDisplayStatus(slot);
 		*detail = ok ? QStringLiteral("attach(%1,%2 %3x%4px) 成功：%5").arg(x).arg(y).arg(w).arg(h).arg(status)
 			     : QStringLiteral("attach(%1,%2 %3x%4px) 失败：%5").arg(x).arg(y).arg(w).arg(h).arg(status);
 	}
 	return ok != 0;
 }
 
-bool obsAndroidDisplayUpdateRect(int x, int y, int w, int h, QString *detail)
+bool obsAndroidDisplayUpdateRect(int slot, int x, int y, int w, int h, QString *detail)
 {
 	const QJniObject act = hostActivity();
 	if (!act.isValid()) {
@@ -365,7 +374,7 @@ bool obsAndroidDisplayUpdateRect(int x, int y, int w, int h, QString *detail)
 		return false;
 	}
 
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(kDisplayHostClass, "updateRect",
+	const jboolean ok = displayHost(slot).callMethod<jboolean>("updateRect",
 								   "(Landroid/app/Activity;IIII)Z",
 								   act.object<jobject>(), x, y, w, h);
 	if (detail) {
@@ -375,15 +384,15 @@ bool obsAndroidDisplayUpdateRect(int x, int y, int w, int h, QString *detail)
 	return ok != 0;
 }
 
-bool obsAndroidDisplayAcquire(ObsDisplaySurface *out, QString *detail)
+bool obsAndroidDisplayAcquire(int slot, ObsDisplaySurface *out, QString *detail)
 {
 	if (!out)
 		return false;
 
 	*out = ObsDisplaySurface{};
 
-	const QJniObject surface =
-		QJniObject::callStaticObjectMethod(kDisplayHostClass, "getSurface", "()Landroid/view/Surface;");
+	const QJniObject host = displayHost(slot);
+	const QJniObject surface = host.callObjectMethod("getSurface", "()Landroid/view/Surface;");
 	if (!surface.isValid()) {
 		if (detail)
 			*detail = QStringLiteral("ObsDisplayHost.getSurface() 返回 null —— 没 attach 或已经 detach");
@@ -411,10 +420,10 @@ bool obsAndroidDisplayAcquire(ObsDisplaySurface *out, QString *detail)
 	out->window = window;
 	out->windowW = (uint32_t)ANativeWindow_getWidth(window);
 	out->windowH = (uint32_t)ANativeWindow_getHeight(window);
-	out->javaW = (uint32_t)callInt("surfaceWidth");
-	out->javaH = (uint32_t)callInt("surfaceHeight");
-	out->javaFormat = callInt("surfaceFormat");
-	out->rect = callString("rectOnScreen");
+	out->javaW = (uint32_t)callInt(host, "surfaceWidth");
+	out->javaH = (uint32_t)callInt(host, "surfaceHeight");
+	out->javaFormat = callInt(host, "surfaceFormat");
+	out->rect = callString(host, "rectOnScreen");
 
 	if (detail)
 		*detail = QStringLiteral("ANativeWindow=%1x%2  Java surfaceChanged=%3x%4  rect=%5  fmt=%6")
@@ -433,28 +442,29 @@ void obsAndroidDisplayRelease(void *window)
 		ANativeWindow_release((ANativeWindow *)window);
 }
 
-bool obsAndroidDisplayDetach(QString *detail)
+bool obsAndroidDisplayDetach(int slot, QString *detail)
 {
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(kDisplayHostClass, "detach", "()Z");
+	const jboolean ok = displayHost(slot).callMethod<jboolean>("detach", "()Z");
 	if (detail)
 		*detail = ok ? QStringLiteral("预览面已摘掉，surfaceDestroyed 回调到达")
 			     : QStringLiteral("预览面摘掉了但没等到 surfaceDestroyed —— 见 OBS-display 标签原文");
 	return ok != 0;
 }
 
-QString obsAndroidDisplayStatus()
+QString obsAndroidDisplayStatus(int slot)
 {
-	const QString desc = callString("describe");
+	const QJniObject host = displayHost(slot);
+	const QString desc = callString(host, "describe");
 	if (!desc.isEmpty())
 		return desc;
 
 	/* describe() 拿不到时（静态方法没调到 / 类没进 APK）用计数器兜一层 —— 全 0 且总线没接通
 	 * 才是"桥没通"，和"接通了但一个 surface 回调都没发过"是两回事。 */
 	return QStringLiteral("describe 空；计数 attach=%1 created=%2 changed=%3 destroyed=%4")
-		.arg(callInt("attachCount"))
-		.arg(callInt("createdCount"))
-		.arg(callInt("changedCount"))
-		.arg(callInt("destroyedCount"));
+		.arg(callInt(host, "attachCount"))
+		.arg(callInt(host, "createdCount"))
+		.arg(callInt(host, "changedCount"))
+		.arg(callInt(host, "destroyedCount"));
 }
 
 #endif // __ANDROID__

@@ -25,7 +25,11 @@ signals:
 	void DisplayResized();
 
 public:
-	OBSQTDisplay(QWidget *parent = nullptr, Qt::WindowFlags flags = Qt::WindowFlags());
+#ifdef __ANDROID__
+	OBSQTDisplay(QWidget *parent = nullptr, Qt::WindowFlags flags = {}, int displaySlot = 0);
+#else
+	OBSQTDisplay(QWidget *parent = nullptr, Qt::WindowFlags flags = {});
+#endif
 	~OBSQTDisplay() override;
 
 	virtual QPaintEngine *paintEngine() const override;
@@ -49,6 +53,7 @@ private:
 	void releaseDisplay();
 
 #ifdef __ANDROID__
+	const int androidSlot;
 	/* 从 Java 侧现有的 surface 换 ANativeWindow 并 obs_display_create（不重跑 attach）。
 	 * 首启由 CreateDisplay 在 attach 之后调；面事件由 onAndroidSurfaceEvent 调。
 	 * 已有面时幂等返回 true。不负责 emit DisplayCreated（调用方决定何时发）。 */

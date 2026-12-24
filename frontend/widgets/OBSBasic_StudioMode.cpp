@@ -31,7 +31,11 @@
 
 void OBSBasic::CreateProgramDisplay()
 {
+#ifdef __ANDROID__
+	program = new OBSQTDisplay(this, {}, 1);
+#else
 	program = new OBSQTDisplay();
+#endif
 
 	program->setContextMenuPolicy(Qt::CustomContextMenu);
 	connect(program.data(), &QWidget::customContextMenuRequested, this, &OBSBasic::ProgramViewContextMenuRequested);

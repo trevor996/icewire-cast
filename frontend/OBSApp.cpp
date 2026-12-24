@@ -1836,7 +1836,7 @@ static void androidSyncPreviewVisibility()
 		 * 把它脚下这块面藏掉 —— 投影仪整个内容就是这块面，等于开出来必黑。
 		 * 只放行主人那一个窗：主预览（OBSBasicPreview，非顶层窗）当主人时 owner 不在这个循环里，
 		 * 设置/添加源那些对话框照旧藏面，3-3 的原语义没被削弱。 */
-		const QWidget *faceOwner = qobject_cast<QWidget *>(obsAndroidDisplayLifecycleOwner());
+		const QWidget *faceOwner = qobject_cast<QWidget *>(obsAndroidDisplayLifecycleOwner(0));
 		const auto tops = qApp->topLevelWidgets();
 		for (const QWidget *w : tops) {
 			if (!w->isVisible() || !w->isWindow() || w == main || w == faceOwner)

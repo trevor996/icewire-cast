@@ -79,7 +79,12 @@ static bool QTToGSWindow(QWindow *window, gs_window &gswindow)
 }
 #endif // !__ANDROID__ (QTToGSWindow)
 
+#ifdef __ANDROID__
+OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags, int displaySlot)
+	: QWidget(parent, flags), androidSlot(displaySlot)
+#else
 OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(parent, flags)
+#endif
 {
 	setAttribute(Qt::WA_PaintOnScreen);
 	setAttribute(Qt::WA_StaticContents);
@@ -127,12 +132,10 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 
 OBSQTDisplay::~OBSQTDisplay()
 {
-#ifdef __ANDROID__
-	/* 只解自己认领的那份：对话框的 OBSQTDisplay 析构时把槽清成 0x0，主预览就再也收不到
-	   surface 事件了（暂停恢复会退化成 B-4 那个坏死）。 */
-	obsAndroidDisplayReleaseLifecycle(this);
-#endif
 	releaseDisplay();
+#ifdef __ANDROID__
+	obsAndroidDisplayReleaseLifecycle(androidSlot, this);
+#endif
 }
 
 void OBSQTDisplay::DestroyDisplay()
@@ -151,21 +154,21 @@ void OBSQTDisplay::releaseDisplay()
 	androidSerial = -1;
 
 	/* 再把 SurfaceView 摘掉并等 surfaceDestroyed —— S1 验过创建/销毁可重入。
-	 * 但**只有槽主能摘**：Java 全应用只有一块共享的 SurfaceView，属性/滤镜/交互对话框那个
+	 * 但**只有槽主能摘**：同一监视器槽只有一块共享的 SurfaceView，属性/滤镜/交互对话框那个
 	 * 同名 preview 控件关框析构时进来一次，就把主预览刚重建好的面 removeView 掉了
 	 * （2026-09-06 00:50 实测：露面 → surfaceCreated#2 + surfaceChanged#5 1076x599 → 1ms 后
 	 * releaseDisplay（主动摘面）→ 预览永久黑屏）。它的 obs_display 早在 display=nullptr 那行
 	 * 交还了，不摘面不会漏任何东西。 */
-	if (!obsAndroidDisplayIsLifecycleOwner(this)) {
+	if (!obsAndroidDisplayIsLifecycleOwner(androidSlot, this)) {
 		obsAndroidDisplayLog("releaseDisplay：ctx=%p 不是预览面主人，只交还 obs_display，不碰共享的 SurfaceView",
 				     (void *)this);
 		return;
 	}
 
 	QString detachDetail;
-	obsAndroidDisplayDetach(&detachDetail);
+	obsAndroidDisplayDetach(androidSlot, &detachDetail);
 	obsAndroidDisplayLog("releaseDisplay（主动摘面）—— %s | %s", qUtf8Printable(detachDetail),
-			     qUtf8Printable(obsAndroidDisplayStatus()));
+			     qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 #endif
 }
 
@@ -218,38 +221,39 @@ void OBSQTDisplay::CreateDisplay()
 	 * 的窗口面分支，不再是 M2 以来的 1x1 pbuffer）。B-4 的暂停恢复复用同一个
 	 * createDisplayFromExistingSurface()，但走不到这（view 还在 → 不重跑 attach，只重建面）。 */
 	const QRect r = AndroidScreenRectPx(this);
+	if (r.isEmpty())
+		return;
 
-	/* 先认领再 attach：Java 只有一块 SurfaceView，抢不到槽的控件（属性/滤镜对话框里那个
+	/* 先认领再 attach：每个槽只有一块 SurfaceView，抢不到槽的控件（属性/滤镜对话框里那个
 	 * preview）一 attach 就会把主预览的面摘走，对话框一关就没人还得回来。
 	 * B-7 甲的例外：**顶层窗**（投影仪/Multiview 就是 OBSQTDisplay 自己当窗，parent=nullptr）
-	 * 走可移交认领 —— 实测 Android 全应用只有一个原生窗、面恒只有一块，投影仪要看得见就必须
-	 * 把主预览挤下去（内嵌 preview 仍然抢不到，那条护的是 00:50 的黑屏事故）。 */
+	 * 可以暂借 Preview 槽，内嵌的属性面板预览不能抢占。 */
 	if (androidSuspended)
 		return;
 
 	const bool preemptive = isWindow();
 	auto onSurface = [this](int what) { onAndroidSurfaceEvent(what); };
 	const bool claimed =
-		preemptive ? obsAndroidDisplayClaimLifecyclePreemptive(this, onSurface)
-			   : obsAndroidDisplayClaimLifecycle(this, onSurface);
+		preemptive ? obsAndroidDisplayClaimLifecyclePreemptive(androidSlot, this, onSurface)
+			   : obsAndroidDisplayClaimLifecycle(androidSlot, this, onSurface);
 	if (!claimed)
 		return;
 
 	QString attachDetail;
-	if (!obsAndroidDisplayAttach(r.x(), r.y(), r.width(), r.height(), &attachDetail)) {
+	if (!obsAndroidDisplayAttach(androidSlot, r.x(), r.y(), r.width(), r.height(), &attachDetail)) {
 		obsAndroidDisplayLog("CreateDisplay: attach 失败，不建 obs_display —— %s", qUtf8Printable(attachDetail));
 		return;
 	}
 
 	if (!createDisplayFromExistingSurface()) {
 		obsAndroidDisplayLog("CreateDisplay: obs_display_create 失败，摘掉预览面 —— %s",
-				     qUtf8Printable(obsAndroidDisplayStatus()));
+				     qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 		QString detachDetail;
-		obsAndroidDisplayDetach(&detachDetail);
+		obsAndroidDisplayDetach(androidSlot, &detachDetail);
 		return;
 	}
 
-	obsAndroidDisplayLog("CreateDisplay: 预览面已上屏 —— %s", qUtf8Printable(obsAndroidDisplayStatus()));
+	obsAndroidDisplayLog("CreateDisplay: 预览面已上屏 —— %s", qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 #else
 	QSize size = GetPixelSize(this);
 
@@ -279,7 +283,7 @@ bool OBSQTDisplay::createDisplayFromExistingSurface()
 
 	ObsDisplaySurface surf;
 	QString acquireDetail;
-	if (!obsAndroidDisplayAcquire(&surf, &acquireDetail)) {
+	if (!obsAndroidDisplayAcquire(androidSlot, &surf, &acquireDetail)) {
 		obsAndroidDisplayLog("createDisplay: acquire 失败 —— %s", qUtf8Printable(acquireDetail));
 		return false;
 	}
@@ -290,7 +294,7 @@ bool OBSQTDisplay::createDisplayFromExistingSurface()
 	if (surf.javaW != (uint32_t)size.width() || surf.javaH != (uint32_t)size.height()) {
 		obsAndroidDisplayLog("createDisplay: 尺寸不吻合 —— 请求 %dx%d，Java=%ux%u，窗口=%ux%u：%s",
 				     size.width(), size.height(), surf.javaW, surf.javaH, surf.windowW, surf.windowH,
-				     qUtf8Printable(obsAndroidDisplayStatus()));
+				     qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 	}
 
 	gs_init_data info = {};
@@ -301,7 +305,7 @@ bool OBSQTDisplay::createDisplayFromExistingSurface()
 	info.window.surface = surf.window;
 
 	display = obs_display_create(&info, backgroundColor);
-	androidSerial = display ? obsAndroidDisplaySerial() : -1;
+	androidSerial = display ? obsAndroidDisplaySerial(androidSlot) : -1;
 
 	/* swapchain 侧 gl_windowinfo_create 已替自己加过一次 ANativeWindow 引用，我们这次
 	 * fromSurface 的引用到此必须还掉，不然泄漏。 */
@@ -339,7 +343,7 @@ void OBSQTDisplay::onAndroidSurfaceEvent(int what)
 		return;
 	}
 
-	const int serial = obsAndroidDisplaySerial();
+	const int serial = obsAndroidDisplaySerial(androidSlot);
 
 	if (serial < 0) {
 		if (display) {
@@ -369,12 +373,15 @@ void OBSQTDisplay::onAndroidSurfaceEvent(int what)
 	}
 
 	if (createDisplayFromExistingSurface()) {
+		const QRect rect = AndroidScreenRectPx(this);
+		if (!rect.isEmpty())
+			obsAndroidDisplayUpdateRect(androidSlot, rect.x(), rect.y(), rect.width(), rect.height(), nullptr);
 		emit DisplayCreated(this);
 		obsAndroidDisplayLog("surfaceEvent#%d：已在新面上重建预览面 —— %s", what,
-				     qUtf8Printable(obsAndroidDisplayStatus()));
+				     qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 	} else {
 		obsAndroidDisplayLog("surfaceEvent#%d：重建失败 —— %s", what,
-				     qUtf8Printable(obsAndroidDisplayStatus()));
+				     qUtf8Printable(obsAndroidDisplayStatus(androidSlot)));
 	}
 }
 #endif
@@ -423,7 +430,7 @@ void OBSQTDisplay::resizeEvent(QResizeEvent *event)
 		 * 否则渲染视口与窗口面尺寸错位，多出来的部分是没清过的黑。 */
 		const QRect r = AndroidScreenRectPx(this);
 		QString d;
-		obsAndroidDisplayUpdateRect(r.x(), r.y(), r.width(), r.height(), &d);
+		obsAndroidDisplayUpdateRect(androidSlot, r.x(), r.y(), r.width(), r.height(), &d);
 #endif
 	}
 
@@ -443,7 +450,7 @@ void OBSQTDisplay::OnMove()
 		/* 位置变了（尺寸可能没变）也要推给 Java，SurfaceView 才跟得住。 */
 		const QRect r = AndroidScreenRectPx(this);
 		QString d;
-		obsAndroidDisplayUpdateRect(r.x(), r.y(), r.width(), r.height(), &d);
+		obsAndroidDisplayUpdateRect(androidSlot, r.x(), r.y(), r.width(), r.height(), &d);
 #endif
 	}
 }

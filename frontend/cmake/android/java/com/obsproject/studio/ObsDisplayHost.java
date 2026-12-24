@@ -24,9 +24,8 @@
  *   3) android.view.Surface 在 SDK 35 没有公开尺寸读取口，尺寸只能靠 surfaceChanged 的
  *      三个参数记 —— 所以下面 surfaceWidth/Height 的计数器和 native 侧交叉校验都在。
  *
- * 当前只做**单个活动显示**（预览）。多面（Multiview/投影仪，plan §五 B-7）到位时再把
- * 这套改成按 id 建表；现在只有 ui->preview 一个 OBSQTDisplay 会 attach，单槽够用且与
- * S1 已验形态一致。
+ * Preview and Program each own a host, SurfaceView, and lifecycle serial.
+ * Projectors can temporarily take over the Preview slot.
  *
  * B-8（3-5 复跑暴露的缺陷，见 plan.md §五 B-8）新加两件东西：
  *   * **surfaceSerial**：每次 surfaceCreated +1，native 用它判断"手上这张 obs_display 绑的
@@ -85,59 +84,71 @@ public final class ObsDisplayHost {
     /** B-8 自愈：连着重挂几次都换不来一张对的 surface 就收手，别跟系统无限来回 */
     private static final int HEAL_MAX = 3;
 
-    private static Activity activity;
-    private static SurfaceView view;
-    private static SurfaceHolder holder;
-    private static final Callbacks callbacks = new Callbacks();
+    private Activity activity;
+    private SurfaceView view;
+    private SurfaceHolder holder;
+    private final Callbacks callbacks = new Callbacks();
 
-    private static volatile CountDownLatch sizeLatch;
+    private volatile CountDownLatch sizeLatch;
 
     /** native 请求的屏幕绝对像素矩形（目标） */
-    private static int reqX = -1;
-    private static int reqY = -1;
-    private static int reqW = -1;
-    private static int reqH = -1;
+    private int reqX = -1;
+    private int reqY = -1;
+    private int reqW = -1;
+    private int reqH = -1;
 
     /** surfaceChanged 报回来的真实尺寸 */
-    private static int surfaceWidth = -1;
-    private static int surfaceHeight = -1;
-    private static int surfaceFormat = 0;
+    private int surfaceWidth = -1;
+    private int surfaceHeight = -1;
+    private int surfaceFormat = 0;
 
     /** 校正后回读到的、SurfaceView 真正在屏幕上的绝对像素矩形 */
-    private static int onScreenX = -1;
-    private static int onScreenY = -1;
-    private static int onScreenW = -1;
-    private static int onScreenH = -1;
+    private int onScreenX = -1;
+    private int onScreenY = -1;
+    private int onScreenW = -1;
+    private int onScreenH = -1;
 
-    private static int createdCount = 0;
-    private static int changedCount = 0;
-    private static int destroyedCount = 0;
-    private static int attachCount = 0;
+    private int createdCount = 0;
+    private int changedCount = 0;
+    private int destroyedCount = 0;
+    private int attachCount = 0;
     /** 每挂一次 SurfaceView +1（首次 attach 和 B-8 自愈重挂都算），给日志编号用 */
-    private static int mountCount = 0;
+    private int mountCount = 0;
     /** B-8：每次 surfaceCreated +1，native 用它认"手上这张 obs_display 绑的是哪张面" */
-    private static int surfaceSerial = 0;
+    private int surfaceSerial = 0;
     /** B-8 自愈：最后一次 armHeal 的代号，只有它对得上才动手 */
-    private static int healSeq = 0;
+    private int healSeq = 0;
     /** B-8 自愈：连着几次检查都没换来一张尺寸对得上的 surface；到 HEAL_MAX 就收手 */
-    private static int healStreak = 0;
+    private int healStreak = 0;
     /**
      * 3-3 模态遮挡：true = 面是被我们**主动**藏起来的（有模态窗口或弹出菜单压着），不是故障。
      * 藏面期间 attach 和自愈重挂一律拒绝 —— 否则主窗口一次重绘就把面又盖回对话框上面了；
      * 露面不需要重新 attach：view 一直挂在层里，改回 VISIBLE 系统自会发一套 created+changed，
      * 交给 B-8 那套"事件号 + 现读 serial"的路子重建 obs_display。
      */
-    private static boolean hiddenForModal = false;
+    private boolean hiddenForModal = false;
     /** 自愈的延时检查跑在 Android UI 线程上（要碰 view），所以挂在主 Looper */
     private static final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private static String lastAction = "<none>";
+    private String lastAction = "<none>";
 
-    private ObsDisplayHost() {}
+    private static final ObsDisplayHost PREVIEW = new ObsDisplayHost(0);
+    private static final ObsDisplayHost PROGRAM = new ObsDisplayHost(1);
+    private final int slot;
 
-    private static final class Callbacks implements SurfaceHolder.Callback {
+    private ObsDisplayHost(int slot) {
+        this.slot = slot;
+    }
+
+    public static ObsDisplayHost forSlot(int slot) {
+        return slot == 1 ? PROGRAM : PREVIEW;
+    }
+
+    private final class Callbacks implements SurfaceHolder.Callback {
         @Override
         public void surfaceCreated(SurfaceHolder h) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
+                if (h != holder)
+                    return;
                 createdCount++;
                 surfaceSerial++;
                 lastAction = "surfaceCreated#" + createdCount + " serial=" + surfaceSerial;
@@ -154,7 +165,9 @@ public final class ObsDisplayHost {
 
         @Override
         public void surfaceChanged(SurfaceHolder h, int fmt, int w, int ht) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
+                if (h != holder)
+                    return;
                 changedCount++;
                 surfaceWidth = w;
                 surfaceHeight = ht;
@@ -175,7 +188,9 @@ public final class ObsDisplayHost {
 
         @Override
         public void surfaceDestroyed(SurfaceHolder h) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
+                if (holder != null && h != holder)
+                    return;
                 destroyedCount++;
                 surfaceWidth = -1;
                 surfaceHeight = -1;
@@ -192,23 +207,23 @@ public final class ObsDisplayHost {
      * nativeSurfaceEvent。在 Android UI 线程被调，只允许"投递并立即返回"，
      * 绝不能同步等 Qt 主线程 —— attach() 正阻塞 Qt 线程等 surfaceChanged 闩，同步等必死锁。
      * what 只用来给 native 的日志标"这次是哪种回调"，不参与决策。 */
-    private static native void nativeSurfaceEvent(int what);
+    private static native void nativeSurfaceEvent(int slot, int what);
 
     /* B-5：预览面触摸转发。SurfaceView 收到 MotionEvent 后，把动作 + view 内物理像素坐标交给
      * native，由它换算成逻辑坐标、合成 QMouseEvent 投给 OBSBasicPreview（拖拽/选择）。 */
-    private static native void nativeTouch(int action, float xPx, float yPx);
+    private static native void nativeTouch(int slot, int action, float xPx, float yPx);
 
-    private static void safeNativeTouch(int action, float xPx, float yPx)
+    private void safeNativeTouch(int action, float xPx, float yPx)
     {
         try {
-            nativeTouch(action, xPx, yPx);
+            nativeTouch(slot, action, xPx, yPx);
         } catch (UnsatisfiedLinkError e) {
             Log.w(TAG, "nativeTouch 未注册: " + e.getMessage());
         }
     }
 
     /** 覆盖 onTouchEvent 把触摸转成 native 回调的 SurfaceView（其余行为同普通 SurfaceView）。 */
-    private static final class TouchView extends SurfaceView {
+    private final class TouchView extends SurfaceView {
         TouchView(Activity act)
         {
             super(act);
@@ -223,10 +238,10 @@ public final class ObsDisplayHost {
         }
     }
 
-    private static void safeNativeEvent(int what)
+    private void safeNativeEvent(int what)
     {
         try {
-            nativeSurfaceEvent(what);
+            nativeSurfaceEvent(slot, what);
         } catch (UnsatisfiedLinkError e) {
             // native 还没注册上（理论上 attach 前就注册了，兜一层不让回调崩）。
             Log.w(TAG, "nativeSurfaceEvent 未注册: " + e.getMessage());
@@ -261,7 +276,7 @@ public final class ObsDisplayHost {
      * 换新的之前先摘旧的且**不等 surfaceDestroyed**：调用方就在 UI 线程上，等就是自锁；
      * 要等的是 native 那条路（detach()，跑在 Qt 线程）。
      */
-    private static boolean mountView(Activity act, int x, int y, int w, int h)
+    private boolean mountView(Activity act, int x, int y, int w, int h)
     {
         if (act == null) {
             Log.e(TAG, "mountView：activity 为 null，挂不出视图");
@@ -270,7 +285,7 @@ public final class ObsDisplayHost {
 
         SurfaceView old;
         SurfaceHolder oldHolder;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             old = view;
             oldHolder = holder;
             view = null;
@@ -295,7 +310,7 @@ public final class ObsDisplayHost {
         lp.gravity = Gravity.TOP | Gravity.LEFT;
         lp.leftMargin = x;
         lp.topMargin = y;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             view = v;
             holder = sh;
             activity = act;
@@ -312,8 +327,8 @@ public final class ObsDisplayHost {
      * 并把它对齐到目标矩形为止。返回 false 的两种情况要分得开：视图没建起来（Activity 为
      * null / UI 线程没回话），和视图建起来了但系统没发 surface（超时）—— 两者都会打原文。
      */
-    public static boolean attach(final Activity act, int x, int y, int w, int h) {
-        synchronized (ObsDisplayHost.class) {
+    public boolean attach(final Activity act, int x, int y, int w, int h) {
+        synchronized (ObsDisplayHost.this) {
             if (hiddenForModal) {
                 lastAction = "attach 被拒：3-3 藏面中（模态窗口/菜单还开着），不建面盖回它上面";
                 Log.i(TAG, lastAction);
@@ -325,12 +340,12 @@ public final class ObsDisplayHost {
                 return false;
             }
             if (view != null) {
-                Log.w(TAG, "attach 前一个显示面还挂着，先摘掉（当前只支持单活动显示）");
+                Log.w(TAG, "Replacing the existing surface for this monitor");
             }
         }
         detach();
 
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             sizeLatch = new CountDownLatch(1);
             activity = act;
             reqX = x;
@@ -354,7 +369,7 @@ public final class ObsDisplayHost {
         }, UI_POST_MS);
 
         if (!posted || !postedOk[0] || act == null) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
                 sizeLatch = null;
                 lastAction = "UI 线程没把视图加上（posted=" + posted + " ok=" + postedOk[0] + "）";
                 Log.e(TAG, lastAction);
@@ -370,7 +385,7 @@ public final class ObsDisplayHost {
             gotSurface = false;
         }
 
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             sizeLatch = null;
             if (gotSurface)
                 Log.i(TAG, "尺寸就绪 " + surfaceWidth + "x" + surfaceHeight + "（created=" + createdCount
@@ -385,7 +400,7 @@ public final class ObsDisplayHost {
         else
             armHeal("attach 没等到 surface");
 
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             lastAction = (gotSurface ? "对齐后 onScreen=(" : "未拿到 surface，onScreen≈(") + onScreenX + "," + onScreenY + ") "
                          + onScreenW + "x" + onScreenH + " 目标=(" + reqX + "," + reqY + ") " + reqW + "x" + reqH;
             Log.i(TAG, lastAction);
@@ -405,10 +420,10 @@ public final class ObsDisplayHost {
      * 三次 updateRect 之前 surface 就被销毁了（surfaceDestroyed#1），之后 4 分钟一个 created 都没有，
      * 预览一直黑。所以每次推几何都挂一个到点检查（armHeal），换不来对得上的 surfaceChanged 就整块重挂。
      */
-    public static boolean updateRect(final Activity act, final int x, final int y, final int w, final int h) {
+    public boolean updateRect(final Activity act, final int x, final int y, final int w, final int h) {
         if (act == null)
             return false;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             if (view == null) {
                 lastAction = "updateRect 无面（未 attach 或已 detach）(" + x + "," + y + ") " + w + "x" + h;
                 return false;
@@ -422,7 +437,7 @@ public final class ObsDisplayHost {
             @Override
             public void run() {
                 SurfaceView vv;
-                synchronized (ObsDisplayHost.class) {
+                synchronized (ObsDisplayHost.this) {
                     vv = view;
                 }
                 if (vv == null)
@@ -431,17 +446,24 @@ public final class ObsDisplayHost {
                 if (!(p instanceof FrameLayout.LayoutParams))
                     return;
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) p;
-                if (lp.width == w && lp.height == h && lp.leftMargin == x && lp.topMargin == y) {
+                if (!(vv.getParent() instanceof View))
+                    return;
+                View parent = (View) vv.getParent();
+                int[] origin = new int[2];
+                parent.getLocationOnScreen(origin);
+                int left = x - origin[0] - parent.getPaddingLeft();
+                int top = y - origin[1] - parent.getPaddingTop();
+                if (lp.width == w && lp.height == h && lp.leftMargin == left && lp.topMargin == top) {
                     // 没变就别惊动 relayout，但面可能已经是死的（死在这时候看不出来），照样查一次。
                     armHeal("updateRect(几何未变)");
                     return;
                 }
                 lp.width = w;
                 lp.height = h;
-                lp.leftMargin = x;
-                lp.topMargin = y;
+                lp.leftMargin = left;
+                lp.topMargin = top;
                 vv.setLayoutParams(lp);
-                synchronized (ObsDisplayHost.class) {
+                synchronized (ObsDisplayHost.this) {
                     onScreenX = x;
                     onScreenY = y;
                     onScreenW = w;
@@ -460,10 +482,10 @@ public final class ObsDisplayHost {
      * armHeal 有资格动手（healSeq 对得上），因为布局抖动期间 updateRect 会连发好几次，
      * 该按的是最后一个目标矩形。
      */
-    private static void armHeal(final String reason)
+    private void armHeal(final String reason)
     {
         final int seq;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             if (view == null)
                 return; // 已 detach，本来就不该有面
             if (hiddenForModal)
@@ -479,13 +501,13 @@ public final class ObsDisplayHost {
     }
 
     /** armHeal 的到点检查（跑在 UI 线程）：surface 尺寸还跟不上目标就把视图重挂一次。 */
-    private static void healIfStale(final int seq, final String reason)
+    private void healIfStale(final int seq, final String reason)
     {
         final Activity act;
         final int x, y, w, h;
         final int curW, curH;
         final int streak;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             if (seq != healSeq)
                 return; // 后面又推过几何，以那次的结果为准
             if (view == null)
@@ -529,7 +551,7 @@ public final class ObsDisplayHost {
      * margin 往回挪那么多、requestLayout，再给 traversal 一点时间。状态栏/标题/padding 造成
      * 的固定偏移第一下就能修掉；不收敛就停在最后一轮，交给 native 的交叉校验报原文。
      */
-    private static void alignToRequest(final Activity act) {
+    private void alignToRequest(final Activity act) {
         final int[] cur = new int[2];
         for (int pass = 0; pass < ALIGN_PASSES; pass++) {
             final int passNo = pass;
@@ -537,7 +559,7 @@ public final class ObsDisplayHost {
                 @Override
                 public void run() {
                     SurfaceView v;
-                    synchronized (ObsDisplayHost.class) {
+                    synchronized (ObsDisplayHost.this) {
                         v = view;
                     }
                     if (v == null) {
@@ -554,12 +576,12 @@ public final class ObsDisplayHost {
                 return;
 
             final int errX, errY;
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
                 errX = reqX - cur[0];
                 errY = reqY - cur[1];
             }
             if (Math.abs(errX) <= ALIGN_TOL_PX && Math.abs(errY) <= ALIGN_TOL_PX) {
-                synchronized (ObsDisplayHost.class) {
+                synchronized (ObsDisplayHost.this) {
                     onScreenX = cur[0];
                     onScreenY = cur[1];
                     SurfaceView v = view;
@@ -576,7 +598,7 @@ public final class ObsDisplayHost {
                 @Override
                 public void run() {
                     SurfaceView v;
-                    synchronized (ObsDisplayHost.class) {
+                    synchronized (ObsDisplayHost.this) {
                         v = view;
                     }
                     if (v == null)
@@ -591,7 +613,7 @@ public final class ObsDisplayHost {
                 }
             }, UI_POST_MS);
 
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
                 onScreenX = cur[0] + errX;
                 onScreenY = cur[1] + errY;
                 lastAction = "对齐校正#" + (passNo + 1) + " 误差(" + errX + "," + errY + ")px → 移 margin";
@@ -610,12 +632,12 @@ public final class ObsDisplayHost {
      * 从父容器摘掉 SurfaceView 并等 surfaceDestroyed 真的跑过 —— native 侧要在它返回之后
      * 才（或已）处理 display，S1 验过这条路可重入。没有显示面时也算成功（幂等）。
      */
-    public static boolean detach() {
+    public boolean detach() {
         final SurfaceView v;
         final Activity act;
         final int before;
         final boolean surfaceWasDead;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             v = view;
             act = activity;
             before = destroyedCount;
@@ -648,7 +670,7 @@ public final class ObsDisplayHost {
         // 摘之前面就是死的（B-8 抖成那样的常态）：surfaceDestroyed 永远不会再来，
         // 再等就是白卡 Qt 线程 DESTROY_WAIT_MS —— attach 开头会调 detach，等于每次重挂都慢 3 秒。
         if (surfaceWasDead) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
                 lastAction = "视图已摘；摘之前 surface 就是死的（不白等 surfaceDestroyed）";
             }
             Log.i(TAG, lastAction);
@@ -657,7 +679,7 @@ public final class ObsDisplayHost {
 
         final long deadline = SystemClock.uptimeMillis() + DESTROY_WAIT_MS;
         while (SystemClock.uptimeMillis() < deadline) {
-            synchronized (ObsDisplayHost.class) {
+            synchronized (ObsDisplayHost.this) {
                 if (destroyedCount > before) {
                     lastAction = "surfaceDestroyed 已到达（第 " + destroyedCount + " 次）";
                     return true;
@@ -671,7 +693,7 @@ public final class ObsDisplayHost {
             }
         }
 
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             lastAction = "摘掉视图后 " + DESTROY_WAIT_MS + "ms 内没等到 surfaceDestroyed（计数仍 " + before + "）";
             Log.w(TAG, lastAction);
             return false;
@@ -679,30 +701,30 @@ public final class ObsDisplayHost {
     }
 
     /** native 换 ANativeWindow 的那个 Surface；没 attach 或已 detach 时返回 null。 */
-    public static synchronized Surface getSurface() {
+    public synchronized Surface getSurface() {
         return holder != null ? holder.getSurface() : null;
     }
 
-    public static synchronized int surfaceWidth() {
+    public synchronized int surfaceWidth() {
         return surfaceWidth;
     }
 
-    public static synchronized int surfaceHeight() {
+    public synchronized int surfaceHeight() {
         return surfaceHeight;
     }
 
-    public static synchronized int surfaceFormat() {
+    public synchronized int surfaceFormat() {
         return surfaceFormat;
     }
 
     /** "left,top,width,height" 全是要在屏幕上采样时用的绝对像素（screencap 坐标同一套）。 */
-    public static String rectOnScreen() {
+    public String rectOnScreen() {
         final SurfaceView v;
         final Activity act;
         final int sx, sy, sw, sh;
         // 先在这把锁里把要用的引用和兜底值取出来，**出锁之后再回 UI 线程**取真值 ——
         // UI 线程上 attach/align 的 Runnable 也要这把锁，锁里等它就死锁。
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             v = view;
             act = activity;
             if (v == null)
@@ -725,7 +747,7 @@ public final class ObsDisplayHost {
                 }
             }, UI_POST_MS))
             return "";
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             onScreenX = out[0];
             onScreenY = out[1];
             onScreenW = out[2];
@@ -742,16 +764,16 @@ public final class ObsDisplayHost {
      * 在新面上重建"的往返，全交给你下面看到的 B-8 那条状态驱动的路（这条路实测是通的：
      * surfaceEvent#0 → 销毁；露面 → surfaceCreated#2 + surfaceChanged#5 拿回 1076x599）。
      * 至于曾经"关框后预览永久黑屏"，真凶不是这趟往返，而是对话框那个同名 preview 控件析构时
-     * 以非槽主身份把这块**全应用唯一**的 SurfaceView removeView 掉了 —— native 侧
+     * 以非槽主身份把该监视器的 SurfaceView removeView 掉了 —— native 侧
      * OBSQTDisplay::releaseDisplay 现在先用 obsAndroidDisplayIsLifecycleOwner 问一句。
      * 非阻塞：不等 surface 回调。
      * 返回 false 只有一个意思：现在没有可藏可露的视图（没 attach 过或已 detach）。
      */
-    public static boolean setVisible(final boolean visible)
+    public boolean setVisible(final boolean visible)
     {
         final Activity act;
         final SurfaceView v;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             if (hiddenForModal == !visible)
                 return view != null; // 幂等：状态没变就别惊动 relayout
             /* 先记期望状态再管视图在不在：hiddenForModal 是"现在该不该露脸"的唯一真相，
@@ -792,34 +814,34 @@ public final class ObsDisplayHost {
      * 活的 surface 才给序号，否则返回 -1 —— 两个值在同一把锁里读，native 不必关心
      * lost/gained 谁先到（乱序最多是多跑一次幂等检查）。
      */
-    public static synchronized int surfaceSerial() {
+    public synchronized int surfaceSerial() {
         return surfaceWidth > 0 ? surfaceSerial : -1;
     }
 
-    public static synchronized int createdCount() {
+    public synchronized int createdCount() {
         return createdCount;
     }
 
-    public static synchronized int changedCount() {
+    public synchronized int changedCount() {
         return changedCount;
     }
 
-    public static synchronized int destroyedCount() {
+    public synchronized int destroyedCount() {
         return destroyedCount;
     }
 
-    public static synchronized int attachCount() {
+    public synchronized int attachCount() {
         return attachCount;
     }
 
-    public static synchronized String lastAction() {
+    public synchronized String lastAction() {
         return lastAction;
     }
 
     /** 一行快照，给 native 直接塞进日志/冒烟结论文本。 */
-    public static String describe() {
+    public String describe() {
         String base;
-        synchronized (ObsDisplayHost.class) {
+        synchronized (ObsDisplayHost.this) {
             base = "attach=" + attachCount + " mount=" + mountCount + " created=" + createdCount + " changed="
                    + changedCount + " destroyed=" + destroyedCount + " serial="
                    + (surfaceWidth > 0 ? surfaceSerial : -1) + " healStreak=" + healStreak

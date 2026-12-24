@@ -194,8 +194,8 @@ set_target_properties(
     # androiddeployqt 就不再拿自己的模板覆盖清单（同 android-shell 的做法）。
     QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake/android"
     QT_ANDROID_PACKAGE_NAME "com.turnkeydsn.icewirecast.nativebeta"
-    QT_ANDROID_VERSION_NAME "0.1.1"
-    QT_ANDROID_VERSION_CODE 2
+    QT_ANDROID_VERSION_NAME "0.1.2"
+    QT_ANDROID_VERSION_CODE 3
     QT_ANDROID_COMPILE_SDK_VERSION 36
     QT_ANDROID_TARGET_SDK_VERSION 36
     QT_ANDROID_MIN_SDK_VERSION 29)

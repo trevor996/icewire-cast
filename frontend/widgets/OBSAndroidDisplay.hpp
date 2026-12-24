@@ -23,31 +23,31 @@ struct ObsDisplaySurface {
 
 // 建显示面并等到 surface 可用 + 对齐到 (x,y,w,h)。失败时 detail 里写清楚是"视图没加上"
 // 还是"等 surface 超时"。
-bool obsAndroidDisplayAttach(int x, int y, int w, int h, QString *detail);
+bool obsAndroidDisplayAttach(int slot, int x, int y, int w, int h, QString *detail);
 
 // B-3 几何同步：控件 move/resize 后把新的屏幕绝对像素矩形推给已挂着的 SurfaceView（非阻塞，
 // 不等 surfaceChanged）。没有活动显示面时返回 false（首次建面走 attach）。
-bool obsAndroidDisplayUpdateRect(int x, int y, int w, int h, QString *detail);
+bool obsAndroidDisplayUpdateRect(int slot, int x, int y, int w, int h, QString *detail);
 
 // 把当前 surface 换成 ANativeWindow*（加一次引用）并填好三个尺寸来源。
 // 必须紧跟在 attach 之后、obs_display_create 之前调；用完交给 obsAndroidDisplayRelease。
-bool obsAndroidDisplayAcquire(ObsDisplaySurface *out, QString *detail);
+bool obsAndroidDisplayAcquire(int slot, ObsDisplaySurface *out, QString *detail);
 
 // 归还 acquire 加的那次引用（swapchain 自己那份由 gl_windowinfo 管）。
 void obsAndroidDisplayRelease(void *window);
 
 // 摘掉显示面并等 surfaceDestroyed 到达（native 应在销毁 display 之后调）。
-bool obsAndroidDisplayDetach(QString *detail);
+bool obsAndroidDisplayDetach(int slot, QString *detail);
 
 // 一行状态快照（attach/created/changed/destroyed 计数 + 尺寸 + rect），给日志/冒烟正文用。
-QString obsAndroidDisplayStatus();
+QString obsAndroidDisplayStatus(int slot);
 
 // B-8：Java 现在到底有没有一张活着的 surface。有 → 它的序号（每次 surfaceCreated +1）；
 // 没有 → -1。native 每收到一次面事件就回读这个值来决定"销毁 / 重建 / 不动"，不再靠
 // "先 lost 后 gained"的回调顺序（B-8 实测：面可以在没有任何人请求的情况下被系统收走，
 // 顺序一乱旧实现就把刚建好的面拆了或者干脆不建）。序号还顺带回答"手上这张 obs_display
 // 绑的是哪张窗口"—— 变了就必须重建。
-int obsAndroidDisplaySerial();
+int obsAndroidDisplaySerial(int slot);
 
 // 3-3 模态遮挡：预览面是**独立窗口层**的 SurfaceView（setZOrderOnTop(true) + addContentView），
 // Qt 的对话框/菜单在 z 序上压不住它 —— 不藏就会看见"设置窗口背后露出一块实时画面"。
@@ -76,32 +76,28 @@ enum ObsAndroidSurfaceEvent {
     ObsAndroidSurfaceGranted = 4, // 面还回来了：重跑 CreateDisplay
 };
 
-// B-4/B-8 生命周期：**认领**"面有变化"的回调槽。Java 只有一块 SurfaceView（单活动显示），
+// B-4/B-8 生命周期：**认领**"面有变化"的回调槽。Java 为 Preview 和 Program 各维护一个 SurfaceView，
 // 所以这个槽一次只能有一个主人：谁先在 CreateDisplay 里抢到，谁就是预览面的主人；对话框
 // （属性/滤镜/交互）里那些同名 preview 控件抢不到，也就进不去 attach —— 放进去过一次就是
 // "对话框一关，主预览再也建不回来"（2026-09-06 00:25 实测，plan.md §五 3-3 补记）。
 // 返回 false = 槽里已有别的主人，调用方这次别碰 Java；主人自己再来一次是幂等的 true。
 // Java 侧三个 surface 回调都经 RegisterNatives 打进 nativeSurfaceEvent，投递到 ctx 所在线程
 // 后跑 OBSQTDisplay::onAndroidSurfaceEvent —— 那里回读状态再决定销毁还是重建。
-bool obsAndroidDisplayClaimLifecycle(QObject *ctx, std::function<void(int)> onSurfaceEvent);
+bool obsAndroidDisplayClaimLifecycle(int slot, QObject *ctx, std::function<void(int)> onSurfaceEvent);
 // 只有主人自己解绑才生效（主人已经析构时也放行），免得对话框析构把主预览的槽清成 0x0。
-void obsAndroidDisplayReleaseLifecycle(QObject *ctx);
+void obsAndroidDisplayReleaseLifecycle(int slot, QObject *ctx);
 
-// ctx 是不是当前槽主（槽空着时谁都算）。用途：全应用只有一块 Java SurfaceView，摘它等于把
+// ctx 是不是当前槽主。用途：每个槽只有一块 Java SurfaceView，摘它等于把
 // 主预览的面一起拆了 —— 所以 releaseDisplay 里的 detach 必须先问这一句，非主人只交还自己的
 // obs_display、不碰 Java。
-bool obsAndroidDisplayIsLifecycleOwner(QObject *ctx);
+bool obsAndroidDisplayIsLifecycleOwner(int slot, QObject *ctx);
 
 // B-7 甲（投影仪 / Multiview）：**可移交**的认领。与上面那条的差别只在"槽里已有别的主人"时怎么办 ——
 // 这条不拒绝，而是把现任主人**挂起**（只留一层）并给它发 ObsAndroidSurfaceRevoked 让它交还自己的
 // obs_display；它 release/析构时，挂起的那位被回位并收到 ObsAndroidSurfaceGranted，自己重跑 CreateDisplay。
-// 为什么只有投影仪该走这条：18:26 实测（plan.md §五 B-7）Android 上全应用**只有一个原生窗**，
-// 第二个 Qt 顶层窗只是同一个 DecorView 里的嵌套 QtWindow 子 View，SurfaceView 图层恒 ≤1 ——
-// 面只有一块，谁要看得见就得把别人挤下去；而对话框里内嵌的那个 preview 一挤就会把主预览顶成
-// 2026-09-06 00:50 那个黑屏事故，所以它继续走"抢不到就不碰 Java"。
-bool obsAndroidDisplayClaimLifecyclePreemptive(QObject *ctx, std::function<void(int)> onSurfaceEvent);
+// Projectors borrow the Preview slot. Embedded dialog previews cannot replace it.
+bool obsAndroidDisplayClaimLifecyclePreemptive(int slot, QObject *ctx, std::function<void(int)> onSurfaceEvent);
 
 // 当前槽主，槽空着返回 nullptr。3-3 的"有别的窗在场就藏面"要用它**放行投影仪自己那个窗**，
-// 否则投影仪一开就被自己人藏掉。别拿 obsAndroidDisplayIsLifecycleOwner 代替：那条在槽空着时
-// 对任何 ctx 都返回 true，用它等于把整条判据废掉。
-QObject *obsAndroidDisplayLifecycleOwner();
+// 否则投影仪一开就被自己人藏掉。
+QObject *obsAndroidDisplayLifecycleOwner(int slot);
