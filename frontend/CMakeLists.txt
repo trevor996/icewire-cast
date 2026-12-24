@@ -26,8 +26,14 @@ if(NOT TARGET OBS::bpm)
   add_subdirectory("${CMAKE_SOURCE_DIR}/shared/bpm" bpm)
 endif()
 
-add_executable(obs-studio)
-add_executable(OBS::studio ALIAS obs-studio)
+if(OS_ANDROID)
+  find_package(Qt6 REQUIRED COMPONENTS Core)
+  qt_add_executable(obs-studio)
+  add_library(OBS::studio ALIAS obs-studio)
+else()
+  add_executable(obs-studio)
+  add_executable(OBS::studio ALIAS obs-studio)
+endif()
 
 target_link_libraries(
   obs-studio
@@ -85,7 +91,9 @@ include(cmake/feature-youtube.cmake)
 include(cmake/feature-whatsnew.cmake)
 include(cmake/feature-idian-playground.cmake)
 
-add_subdirectory(plugins)
+if(NOT OS_ANDROID)
+  add_subdirectory(plugins)
+endif()
 
 set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
 find_package(qrcodegencpp REQUIRED)
@@ -132,6 +140,8 @@ if(OS_WINDOWS)
   include(cmake/os-windows.cmake)
 elseif(OS_MACOS)
   include(cmake/os-macos.cmake)
+elseif(OS_ANDROID)
+  include(cmake/os-android.cmake)
 elseif(OS_LINUX)
   include(cmake/os-linux.cmake)
 elseif(OS_FREEBSD OR OS_OPENBSD)
@@ -156,6 +166,14 @@ list(JOIN obs_module_list "|" SAFE_MODULES)
 target_compile_definitions(obs-studio PRIVATE "SAFE_MODULES=\"${SAFE_MODULES}\"")
 
 get_target_property(target_sources obs-studio SOURCES)
+if(OS_ANDROID)
+  # 3-2 ②：qt_add_resources（见 cmake/os-android.cmake）会把生成的 qrc_*.cpp 当场挂进
+  # SOURCES，而文件在构建目录的 .qt/rcc/ 下；下面三个 source_group(TREE
+  # "${CMAKE_CURRENT_SOURCE_DIR}") 要求每个文件都在 ROOT 之下，否则 configure 直接失败
+  # （实测报错："source_group ROOT: .../frontend is not a prefix of file:
+  #  .../.qt/rcc/qrc_obsdata.cpp"）。这里只是 IDE 分组用的局部副本，剔掉不影响编译。
+  list(FILTER target_sources EXCLUDE REGEX "/[.]qt/")
+endif()
 set(target_cpp_sources ${target_sources})
 set(target_hpp_sources ${target_sources})
 set(target_qt_sources ${target_sources})

@@ -1,0 +1,64 @@
+# Native Android ICEWIRE Cast frontend
+
+The `codex/native-android-frontend` branch ports the existing ICEWIRE Cast Qt Widgets/OBS frontend to ARM64 Android. It extends the cross-compiled engine in [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The branch keeps the desktop fork’s IWC sign-in, cloud event selection, and studio widgets. The Android WebView is scoped to the existing ICEWIRE account security page. The studio itself is Qt Widgets using libobs and Android EGL surfaces.
+
+This is a development checkpoint. Real-device runtime, capture permissions and streaming are still unverified. No Qt studio APK is published from this checkpoint.
+
+## Windows cross-build
+
+1. Use the Android SDK and dependencies from [ANDROID_ENGINE.md](ANDROID_ENGINE.md). The frontend needs the SDK Platform 36, Build Tools 36, NDK `27.1.12297006`, and Java 17 or newer. It uses Qt 6.9.3 `android_arm64_v8a` and its matching Windows `msvc2022_64` host kit.
+2. Install `nlohmann_json 3.11.3` into the same Android dependency prefix. This header-only package supplies the existing OBS plugin manager and output settings. Cross-compile `qrcodegencpp 1.8.0` with `-fPIC`, and place `libqrcodegencpp.a` and `qrcodegen.hpp` in the prefix. Unpack curl and its pinned OpenSSL runtime.
+3. Configure with the Android NDK toolchain. With paths adjusted for the local checkout, the frontend was configured with the following commands.
+
+```powershell
+$sdk = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
+$ndk = Join-Path $sdk 'ndk/27.1.12297006'
+$qtAndroid = 'C:/tmp/iwc-qt-kits/6.9.3/android_arm64_v8a'
+$qtHost = 'C:/tmp/iwc-qt-kits/6.9.3/msvc2022_64'
+$deps = 'C:/tmp/iwc-android-deps'
+$ffmpeg = 'C:/tmp/iwc-android-package-verified/ffmpeg/prefab/modules/ffmpeg/libs/android.arm64-v8a'
+$curl = 'C:/tmp/iwc-curl-android/prefab/modules/curl'
+$openssl = 'C:/tmp/iwc-openssl-android/prefab/modules'
+$curlLib = "$curl/libs/android.arm64-v8a/libcurl.so"
+$sslLib = "$openssl/ssl/libs/android.arm64-v8a/libssl.so"
+$cryptoLib = "$openssl/crypto/libs/android.arm64-v8a/libcrypto.so"
+$env:ANDROID_SDK_ROOT = $sdk
+$env:ANDROID_NDK_ROOT = $ndk
+$env:JAVA_HOME = 'C:/Program Files/Android/Android Studio/jbr'
+$ffmpegInputs = foreach ($component in @('avcodec', 'avformat', 'avutil', 'swresample', 'swscale')) {
+  "-DFFmpeg_${component}_LIBRARY=$ffmpeg/libffmpeg.so"
+  "-DFFmpeg_${component}_INCLUDE_DIR=$ffmpeg/include"
+}
+cmake -S . -B C:/tmp/iwc-android-frontend-build -G Ninja `
+  "-DCMAKE_MAKE_PROGRAM=$sdk/cmake/3.22.1/bin/ninja.exe" `
+  "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" `
+  '-DANDROID_ABI=arm64-v8a' '-DANDROID_PLATFORM=android-29' '-DANDROID_STL=c++_shared' `
+  '-DOBS_VERSION_OVERRIDE=1.2.0-android-dev' '-DCMAKE_BUILD_TYPE=RelWithDebInfo' `
+  '-DENABLE_UI=ON' '-DENABLE_SCRIPTING=OFF' '-DENABLE_BROWSER=OFF' `
+  "-DCMAKE_PREFIX_PATH=$qtAndroid;$deps" "-DQt6_DIR=$qtAndroid/lib/cmake/Qt6" "-DQT_HOST_PATH=$qtHost" `
+  "-DANDROID_SDK_ROOT=$sdk" "-DANDROID_NDK_ROOT=$ndk" `
+  "-DCURL_LIBRARY=$curlLib" "-DCURL_INCLUDE_DIR=$curl/include" '-DCURL_NO_CURL_CMAKE=ON' `
+  "-Dqrcodegencpp_LIBRARY=$deps/lib/libqrcodegencpp.a" "-Dqrcodegencpp_IMPLIB=$deps/lib/libqrcodegencpp.a" `
+  "-DIWC_ANDROID_PACKAGE_LIBRARIES=$ffmpeg/libffmpeg.so;$curlLib;$sslLib;$cryptoLib" @ffmpegInputs
+cmake --build C:/tmp/iwc-android-frontend-build --target obs-studio --parallel 10
+```
+
+The package configuration uses `com.turnkeydsn.icewirecast.nativebeta`. Android backs the remembered session with its Keystore. The existing ICEWIRE/Supabase CAPTCHA and broadcaster authorization checks still apply.
+
+## Remaining work for the full tablet program
+
+- Package the Qt studio with working native H.264/AAC encoders, RTMP/RTMPS output and direct MP4 recording, then test separate ICEWIRE and YouTube destinations. The engine checkpoint has only camera, audio, screen capture, image sources and transitions enabled.
+- Configure in-process replay muxing. The desktop FFmpeg helper is a separate program and the reference Android port cannot launch it from the APK using the desktop path.
+- Implement Android-rendered browser and peer-camera inputs, the native scorebug text dependency and production media codecs. Test record/mux behavior, output reconnect, lifecycle permissions and sustained recording/streaming on the target Samsung hardware.
+- Validate sign-in, session restoration, permissions and native event/workspace behavior with a real account on the target hardware. Verify 16 KB ELF alignment for all packaged dependencies before signing a public build.
+
+## Dependency references
+
+- [Qt for Android](https://doc.qt.io/qt-6/android.html)
+- [Cloudflare Turnstile integration for native apps](https://developers.cloudflare.com/turnstile/get-started/mobile-implementation/)
+- [Android Keystore encryption configuration](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec)
+- [cunminF Android platform reference at 307d9d2](https://github.com/cunminF/OBS_for_Android/tree/307d9d2f5f49c1b91c2ebf3e6bf99b949ba3f917)
+- [nlohmann JSON v3.11.3](https://github.com/nlohmann/json/tree/v3.11.3), archive SHA-256 `0D8EF5AF7F9794E3263480193C491549B2BA6CC74BB018906202ADA498A79406`
+- [QR-Code-generator v1.8.0](https://github.com/nayuki/QR-Code-generator/tree/720f62bddb7226106071d4728c292cb1df519ceb)
+- [curl 8.18.0 for Android](https://github.com/wellenvogel/curl-android-aar), AAR SHA-256 `2276DC85EA9E8BBD967A974CDF7E6CDB91202852FF33780D19AF3F604A128F2A`
+- [OpenSSL 3.5.5 for Android](https://github.com/wellenvogel/openssl-android-aar), AAR SHA-256 `4D95CB3669200C706334F71F20B5A561D09C34659E3D20661AECD8006D22D0B3`

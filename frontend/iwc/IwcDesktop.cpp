@@ -48,6 +48,7 @@ extern QCef *cef;
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QPointer>
 #include <QPainter>
 #include <QPixmap>
@@ -75,6 +76,11 @@ extern QCef *cef;
 
 #ifdef __APPLE__
 #include <Security/Security.h>
+#endif
+
+#ifdef __ANDROID__
+#include <QJniEnvironment>
+#include <QJniObject>
 #endif
 
 #include <algorithm>
@@ -209,6 +215,54 @@ QString readableError(const QByteArray &body, const QString &fallback)
 	return fallback;
 }
 
+#ifdef __ANDROID__
+QByteArray androidSessionBytes(const QByteArray &bytes, const char *method)
+{
+	QJniEnvironment environment;
+	const jsize size = static_cast<jsize>(bytes.size());
+	jbyteArray input = environment->NewByteArray(size);
+	if (!input || environment.checkAndClearExceptions())
+		return {};
+	environment->SetByteArrayRegion(input, 0, size, reinterpret_cast<const jbyte *>(bytes.constData()));
+	const auto output = QJniObject::callStaticObjectMethod("com/obsproject/studio/IwcSessionStore", method,
+							       "([B)[B", input);
+	environment->DeleteLocalRef(input);
+	if (!output.isValid())
+		return {};
+	const jbyteArray result = output.object<jbyteArray>();
+	QByteArray value(environment->GetArrayLength(result), Qt::Uninitialized);
+	environment->GetByteArrayRegion(result, 0, value.size(), reinterpret_cast<jbyte *>(value.data()));
+	return value;
+}
+
+QString androidSecurityCheck(QDialog *owner)
+{
+	const auto activity = QJniObject::callStaticObjectMethod("org/qtproject/qt/android/QtNative", "activity",
+							       "()Landroid/app/Activity;");
+	if (!activity.isValid())
+		return {};
+	const auto challenge = QJniObject::callStaticObjectMethod(
+		"com/obsproject/studio/IwcSecurityCheck", "start",
+		"(Landroid/app/Activity;)Lcom/obsproject/studio/IwcSecurityCheck;", activity.object<jobject>());
+	if (!challenge.isValid())
+		return {};
+
+	QEventLoop wait;
+	QTimer timer;
+	QObject::connect(owner, &QDialog::finished, &wait, &QEventLoop::quit);
+	QObject::connect(&timer, &QTimer::timeout, &wait, [&] {
+		if (challenge.callMethod<jboolean>("isFinished", "()Z"))
+			wait.quit();
+	});
+	timer.start(125);
+	QTimer::singleShot(180000, &wait, &QEventLoop::quit);
+	wait.exec();
+	challenge.callMethod<void>("cancel", "()V");
+	const auto token = challenge.callObjectMethod("takeToken", "()Ljava/lang/String;");
+	return token.isValid() ? token.toString() : QString{};
+}
+#endif
+
 QByteArray protectBytes(const QByteArray &plain)
 {
 #ifdef _WIN32
@@ -222,6 +276,8 @@ QByteArray protectBytes(const QByteArray &plain)
 	return encrypted;
 #elif defined(__APPLE__)
 	return saveMacKeychainSession(plain) ? QByteArray(kMacKeychainMarker) : QByteArray{};
+#elif defined(__ANDROID__)
+	return androidSessionBytes(plain, "protect");
 #else
 	return plain;
 #endif
@@ -243,6 +299,8 @@ QByteArray unprotectBytes(const QByteArray &encrypted)
 	// Builds created before native Keychain support wrote the session JSON
 	// directly. Accept it once so the next successful refresh can migrate it.
 	return encrypted == QByteArray(kMacKeychainMarker) ? loadMacKeychainSession() : encrypted;
+#elif defined(__ANDROID__)
+	return androidSessionBytes(encrypted, "unprotect");
 #else
 	return encrypted;
 #endif
@@ -425,19 +483,22 @@ public:
 			QString captchaToken;
 #ifdef BROWSER_AVAILABLE
 			CaptchaDialog security(this);
-			if (security.exec() != QDialog::Accepted || security.token().isEmpty()) {
-				feedback->setText("Complete the security check to sign in.");
-				signIn->setEnabled(true);
-				signIn->setText("SIGN IN");
-				return;
-			}
-			captchaToken = security.token();
+			if (security.exec() == QDialog::Accepted)
+				captchaToken = security.token();
+#elif defined(__ANDROID__)
+			captchaToken = androidSecurityCheck(this);
 #else
 			feedback->setText("This ICEWIRE Cast build cannot open the required security check. Install the latest update.");
 			signIn->setEnabled(true);
 			signIn->setText("SIGN IN");
 			return;
 #endif
+			if (captchaToken.isEmpty()) {
+				feedback->setText("Complete the security check to sign in.");
+				signIn->setEnabled(true);
+				signIn->setText("SIGN IN");
+				return;
+			}
 			signIn->setText("SIGNING IN…");
 			QApplication::processEvents();
 			QString error;
@@ -2882,11 +2943,11 @@ bool CloudClient::saveSession(QString *error) const
 			       {"signedInAt", QString::number(currentSession.signedInAt)}};
 	const QByteArray encrypted = protectBytes(QJsonDocument(data).toJson(QJsonDocument::Compact));
 	if (encrypted.isEmpty()) {
-		if (error) *error = "Windows could not securely remember this session.";
+		if (error) *error = "ICEWIRE Cast could not securely remember this session.";
 		return false;
 	}
-	QFile file(sessionFile());
-	if (!file.open(QIODevice::WriteOnly) || file.write(encrypted) != encrypted.size()) {
+	QSaveFile file(sessionFile());
+	if (!file.open(QIODevice::WriteOnly) || file.write(encrypted) != encrypted.size() || !file.commit()) {
 		if (error) *error = "IWC could not save the remembered session.";
 		return false;
 	}
