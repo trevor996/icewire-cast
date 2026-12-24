@@ -68,6 +68,9 @@ $payload = @{
     'lib/arm64-v8a/libffmpeg.so' = $ffmpegLibrary
     'lib/arm64-v8a/liblibobs.so' = (Join-Path $nativeBuild 'libobs/liblibobs.so')
     'lib/arm64-v8a/libobs-opengl.so' = (Join-Path $nativeBuild 'libobs-opengl/libobs-opengl.so')
+    'lib/arm64-v8a/libandroid-camera.so' = (Join-Path $nativeBuild 'plugins/android-camera/android-camera.so')
+    'lib/arm64-v8a/libandroid-audio.so' = (Join-Path $nativeBuild 'plugins/android-audio/android-audio.so')
+    'lib/arm64-v8a/libandroid-screen.so' = (Join-Path $nativeBuild 'plugins/android-screen/android-screen.so')
     'lib/arm64-v8a/libiwc-android-smoke.so' = (Join-Path $nativeBuild 'build-aux/android-engine-smoke/libiwc-android-smoke.so')
 }
 $assets = Join-Path $nativeBuild 'rundir/Release/share/obs/libobs'

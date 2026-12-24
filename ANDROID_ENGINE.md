@@ -1,6 +1,6 @@
 # ICEWIRE Cast Android engine diagnostic
 
-This is an Android build of the OBS engine in the ICEWIRE Cast desktop fork. The separate **ICEWIRE Cast Engine Test** app initializes libobs, its EGL renderer, its audio mixer, and two OBS scenes. It switches the Program scene and checks the rendered center pixel after each switch. It has no network, camera, microphone, or file-picker permission requests. It is a diagnostic build. The production editor, capture and output plugins, ICEWIRE sign-in, and collaboration are separate work.
+This is an Android build of the OBS engine in the ICEWIRE Cast desktop fork. The separate **ICEWIRE Cast Engine Test** app initializes libobs, its EGL renderer, its audio mixer, and two OBS scenes. It switches the Program scene checks the rendered center pixel after each switch, and confirms that Android Camera2, AAudio and screen capture OBS modules register. It has no network, camera, microphone, or file-picker permission requests. It is a diagnostic build. The production editor, permission host, actual capture, output plugins, ICEWIRE sign-in, and collaboration are separate work.
 
 ## Provenance
 
@@ -37,15 +37,15 @@ Invoke-WebRequest 'https://repo.maven.apache.org/maven2/io/github/yearsyan/ffmpe
 ./build-aux/android-engine-smoke/Build-EngineSmoke.ps1 -DependencyPrefix $prefix -FfmpegAar "$work/ffmpeg-mini.aar" -BuildDirectory "$work/build" -OutputApk "$work/ICEWIRE-Cast-Native-Engine-Test-arm64.apk" -JavaHome 'C:/Program Files/Android/Android Studio/jbr'
 ```
 
-The build creates `liblibobs.so`, `libobs-opengl.so`, and `libiwc-android-smoke.so`; packages those libraries, FFmpeg, the OBS effect data and the Java Activity; signs the APK; and checks APK alignment. The output libraries were additionally checked as AArch64 ELF with 16 KiB LOAD segments.
+The build creates `liblibobs.so`, `libobs-opengl.so`, and `libiwc-android-smoke.so`; packages those libraries, three Android capture modules, FFmpeg, the OBS effect data and the Java Activity; signs the APK; and checks APK alignment. The output libraries were additionally checked as AArch64 ELF with 16 KiB LOAD segments.
 
 ## Check on a Galaxy Tab
 
-Install the test APK and launch **ICEWIRE Cast Engine Test**. The expected result is `PASS: native OBS startup, EGL rendering, audio mixer, two composited scenes, Program switch and pixel readback.` For a failure, capture the message or use `adb logcat -s IWC-NativeEngine`. Local checks verified the build, symbols, signing, manifest, and page alignment. No Samsung or compatible emulator was connected for a runtime test.
+Install the test APK and launch **ICEWIRE Cast Engine Test**. The expected result is `PASS: native OBS, EGL, audio mixer, two Program scenes and pixel readback. Camera, microphone and screen source modules registered.` For a failure, capture the message or use `adb logcat -s IWC-NativeEngine`. Local checks verified the build, symbols, signing, manifest, and page alignment. No Samsung or compatible emulator was connected for a runtime test.
 
 ## Continue toward the production app
 
 1. Verify the diagnostic on a representative Samsung model. Then merge the Android Qt application host and surface lifecycle into the actual ICEWIRE frontend. Preserve the sign-in, event selection, scorebug, comments and media integrations already in the fork.
-2. Integrate the Camera2 and AAudio sources along with USB host and MediaProjection permission flow. Validate built-in, wireless, and external sources on the target device instead of assuming that desktop device modules are portable.
+2. Connect the compiled Camera2, AAudio and MediaProjection source modules to a native permission and lifecycle host. Add the USB host capture modules. Validate built-in, wireless, and external sources on the target device instead of assuming that desktop device modules are portable.
 3. Add Android capture/stream foreground lifecycle, hardware encoding, plugin resource packaging, status/recovery and persisted scene collections. Test ICEWIRE and YouTube delivery, recording/replay and monitoring under sustained capture.
 4. Audit existing OBS and Qt ports, native library versions, shipping licenses and matching sources before distributing a production package. The diagnostic excludes those production features.

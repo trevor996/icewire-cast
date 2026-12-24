@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <obs.h>
 #include <graphics/vec4.h>
@@ -161,6 +162,45 @@ static const char *test_scenes(void)
     return result;
 }
 
+static bool has_source_type(const char *id)
+{
+    const char *available = NULL;
+    for (size_t index = 0; obs_enum_source_types(index, &available); ++index)
+        if (available && strcmp(available, id) == 0)
+            return true;
+    return false;
+}
+
+static bool load_capture_modules(const char *graphics_module, const char *data_path)
+{
+    static const struct {
+        const char *file;
+        const char *source;
+    } modules[] = {
+        {"libandroid-camera.so", "android_camera_input"},
+        {"libandroid-audio.so", "android_audio_input"},
+        {"libandroid-screen.so", "android_screen_capture"},
+    };
+    const char *slash = strrchr(graphics_module, '/');
+    if (!slash)
+        return false;
+    char path[1024];
+    const int prefix_length = (int)(slash - graphics_module);
+    for (size_t index = 0; index < sizeof(modules) / sizeof(modules[0]); ++index) {
+        const int size = snprintf(path, sizeof(path), "%.*s/%s", prefix_length, graphics_module,
+                                  modules[index].file);
+        if (size < 0 || (size_t)size >= sizeof(path))
+            return false;
+        obs_module_t *module = NULL;
+        if (obs_open_module(&module, path, data_path) != MODULE_SUCCESS || !obs_init_module(module) ||
+            !has_source_type(modules[index].source)) {
+            __android_log_print(ANDROID_LOG_ERROR, log_tag, "Source did not register: %s", modules[index].source);
+            return false;
+        }
+    }
+    return true;
+}
+
 JNIEXPORT jstring JNICALL Java_com_turnkeydsn_icewirecast_diagnostics_EngineActivity_runProbe(
     JNIEnv *env, jclass type, jstring root_path, jstring module_path)
 {
@@ -197,6 +237,14 @@ JNIEXPORT jstring JNICALL Java_com_turnkeydsn_icewirecast_diagnostics_EngineActi
             int status = obs_reset_video(&video);
             if (status == OBS_VIDEO_SUCCESS) {
                 result = test_scenes();
+                if (strncmp(result, "PASS:", 5) == 0) {
+                    if (load_capture_modules(module, root))
+                        result = "PASS: native OBS, EGL, audio mixer, two Program scenes and pixel readback. "
+                                 "Camera, microphone and screen source modules registered.";
+                    else
+                        result = "FAIL: native rendering passed, but an Android capture source did not register. "
+                                 "See Android logcat.";
+                }
             } else {
                 snprintf(video_error, sizeof(video_error), "FAIL: OBS could not initialize EGL/GLES video (%d). "
                                                            "See Android logcat.",
